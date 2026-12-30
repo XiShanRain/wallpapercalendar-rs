@@ -342,3 +342,119 @@ fn preview_drag_move_and_resize_geometry() {
     assert_eq!(compute_resize_rect(100, 200, 400, 300, 500, 500, true, false, true, false), (460, 460, 40, 40));
     assert_eq!(compute_resize_rect(100, 200, 400, 300, -500, -500, false, true, false, true), (100, 200, 40, 40));
 }
+
+#[test]
+fn wallpaper_library_migration_and_operations() {
+    use crate::model::{Point, Size, Wallpaper, WallpaperSetting};
+
+    // 旧配置：只有 base 与副屏各自的图片，没有 library
+    let mut wp = Wallpaper::default();
+    wp.image_path = Some("assets/a.jpg".into());
+    wp.monitor_settings.insert(
+        r"\\.\DISPLAY2".into(),
+        WallpaperSetting { image_path: Some("assets/b.png".into()), ..Default::default() },
+    );
+    wp.ensure_library();
+    assert_eq!(wp.library.len(), 2);
+    assert_eq!(wp.library[0].device, "");
+    assert_eq!(wp.library[1].device, r"\\.\DISPLAY2");
+    // 再次迁移不重复添加
+    wp.ensure_library();
+    assert_eq!(wp.library.len(), 2);
+
+    let id_a = wp.library[0].id.clone();
+    let id_b = wp.library[1].id.clone();
+    assert!(wp.is_item_active(&wp.library[0]));
+    // 新增一张主屏壁纸并选用
+    let c = wp.add_item("", "c.jpg", "assets/c.jpg".into());
+    assert!(wp.select_item(&c.id));
+    assert_eq!(wp.active_image("").as_deref(), Some("assets/c.jpg"));
+    assert_eq!(wp.active_image(r"\\.\DISPLAY2").as_deref(), Some("assets/b.png"));
+    // 换图时当前使用中的图片同步更新
+    assert!(wp.replace_item(&c.id, "d.jpg".into(), "assets/d.jpg".into()));
+    assert_eq!(wp.active_image("").as_deref(), Some("assets/d.jpg"));
+    assert_eq!(wp.item(&c.id).unwrap().name, "d.jpg");
+    // 删除当前壁纸：自动改用同显示器下一张候选
+    assert!(wp.remove_item(&c.id));
+    assert_eq!(wp.active_image("").as_deref(), Some("assets/a.jpg"));
+    assert!(wp.is_item_active(&wp.item(&id_a).unwrap()));
+    // 删除最后一张主屏壁纸：主屏改为纯背景色，不影响副屏
+    assert!(wp.remove_item(&id_a));
+    assert_eq!(wp.active_image(""), None);
+    assert!(wp.is_item_active(&wp.item(&id_b).unwrap()));
+    // 清除当前选用不会删除列表项
+    let before = wp.library.len();
+    wp.set_active_image(r"\\.\DISPLAY2", None);
+    assert_eq!(wp.active_image(r"\\.\DISPLAY2"), None);
+    assert_eq!(wp.library.len(), before);
+    // 位置/尺寸等字段保持可用
+    let _ = Point { x: 0, y: 0 };
+    let _ = Size { width: 10, height: 10 };
+}
+
+#[test]
+fn wallpaper_backup_legacy_and_snapshot_and_thumb() {
+    use crate::storage::thumb_for;
+    use crate::system::backup::{
+        backup_files_dir, backup_path, load_backup, resolve_entry_file, restore_original_wallpaper,
+        BackupEntry, WallpaperBackup,
+    };
+
+    let root = temp_root("backup");
+    let paths = temp_paths(&root);
+    let src = root.join("original.png");
+    image::RgbaImage::from_pixel(320, 180, image::Rgba([10, 20, 30, 255]))
+        .save(&src)
+        .unwrap();
+
+    // 无备份时还原返回 None，缩略图可生成且尺寸被限制在 192×108 内
+    assert!(load_backup(&paths).is_none());
+    assert_eq!(restore_original_wallpaper(&paths).unwrap(), None);
+    let thumb = thumb_for(&paths, &src).expect("生成缩略图");
+    assert!(thumb.is_file());
+    let t = image::open(&thumb).unwrap();
+    assert!(t.width() <= 192 && t.height() <= 108);
+    // 缓存键稳定，重复获取返回同一路径
+    assert_eq!(thumb_for(&paths, &src).unwrap(), thumb);
+    // 源文件缺失时返回 None
+    assert!(thumb_for(&paths, &root.join("not-exist.png")).is_none());
+
+    // 旧版备份格式：Vec<(设备ID, 路径)> 可读取并解析尺寸/来源
+    std::fs::write(
+        backup_path(&paths),
+        serde_json::to_vec(&vec![(String::new(), src.to_string_lossy().to_string())]).unwrap(),
+    )
+    .unwrap();
+    let legacy = load_backup(&paths).expect("读取旧版备份");
+    assert_eq!(legacy.version, 1);
+    assert_eq!(legacy.entries.len(), 1);
+    assert_eq!((legacy.entries[0].width, legacy.entries[0].height), (320, 180));
+    assert!(!legacy.entries[0].monitor.is_empty());
+    assert_eq!(resolve_entry_file(&paths, &legacy.entries[0]), Some(src.clone()));
+
+    // 新版备份格式：优先使用备份目录内的文件快照，快照丢失时回退原路径
+    let files = backup_files_dir(&paths);
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::copy(&src, files.join("snap.png")).unwrap();
+    let backup = WallpaperBackup {
+        version: 2,
+        created_at: "2026-12-30 20:00:00".into(),
+        entries: vec![BackupEntry {
+            device: String::new(),
+            monitor: "显示器 1（主显示器，320×180）".into(),
+            source_path: src.to_string_lossy().to_string(),
+            stored_file: Some("snap.png".into()),
+            width: 320,
+            height: 180,
+        }],
+    };
+    std::fs::write(backup_path(&paths), serde_json::to_vec_pretty(&backup).unwrap()).unwrap();
+    let loaded = load_backup(&paths).unwrap();
+    assert_eq!(loaded.version, 2);
+    assert_eq!(loaded.created_at, "2026-12-30 20:00:00");
+    assert_eq!(resolve_entry_file(&paths, &loaded.entries[0]), Some(files.join("snap.png")));
+    std::fs::remove_file(files.join("snap.png")).unwrap();
+    assert_eq!(resolve_entry_file(&paths, &loaded.entries[0]), Some(src));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

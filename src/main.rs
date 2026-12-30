@@ -41,7 +41,7 @@ fn run(args: Vec<String>) -> Result<()> {
     let state = ui::state::AppState::new(paths.clone())?;
     application().run(move |cx: &mut App| {
         cx.set_global(state);
-        let bounds = Bounds::centered(None, size(px(300.0), px(640.0)), cx);
+        let bounds = Bounds::centered(None, size(px(360.0), px(700.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -49,7 +49,7 @@ fn run(args: Vec<String>) -> Result<()> {
                     appears_transparent: true,
                     ..Default::default()
                 }),
-                window_min_size: Some(size(px(280.0), px(360.0))),
+                window_min_size: Some(size(px(320.0), px(400.0))),
                 is_resizable: true,
                 ..Default::default()
             },

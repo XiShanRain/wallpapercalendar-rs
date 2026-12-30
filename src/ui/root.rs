@@ -137,6 +137,7 @@ impl Render for RootView {
             let prefs = s.programs().map(|p| p.preferences.clone()).unwrap_or_default();
             (s.tab, s.program_view, prefs, s.message.clone())
         };
+        let restore_panel = cx.global::<AppState>().restore_panel.clone();
         let (new_name, fest_name, fields) = {
             let s = cx.global::<AppState>();
             (
@@ -171,6 +172,7 @@ impl Render for RootView {
 
         div()
             .id(crate::ui::widgets::fixed_id("wpc-root"))
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -300,6 +302,11 @@ impl Render for RootView {
                     .into_any_element()
             } else {
                 div().into_any_element()
+            })
+            .when(restore_panel.is_some(), |el| {
+                el.child(crate::ui::restore_panel::render_restore_overlay(
+                    restore_panel.as_ref().unwrap(),
+                ))
             })
     }
 }

@@ -199,9 +199,7 @@ impl AppState {
                 program.wallpaper.get_or_create_monitor_setting(device).image_path = Some(rel);
             }
         }
-        if let Some(p) = self.cur_program_mut() {
-            p.wallpaper.ensure_library();
-        }
+        program.wallpaper.ensure_library();
         let p = self.group.get_cur_user_programs(&self.user);
         p.programs.push(program);
         self.cur_index = Some(p.programs.len() - 1);

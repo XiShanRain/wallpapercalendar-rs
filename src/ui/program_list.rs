@@ -22,6 +22,13 @@ pub fn render_list(state: &AppState) -> impl IntoElement {
         let author = program.program_info.author.clone();
         let desc = program.program_info.description.clone();
         let _ = (author, desc);
+        let cal_kind = crate::ui::state::calendar_kind(&program.calendar);
+        let wp_count = program.wallpaper.library.len();
+        let subtitle = if wp_count > 0 {
+            format!("{cal_kind} · 壁纸 {wp_count} 张")
+        } else {
+            format!("{cal_kind} · 纯背景色")
+        };
 
         let mut row = div()
                 .id(crate::ui::widgets::uid())
@@ -29,11 +36,11 @@ pub fn render_list(state: &AppState) -> impl IntoElement {
                 .items_center()
                 .gap(px(4.))
                 .w_full()
-                .h(px(if active { 36.0 } else { 28.0 }))
+                .min_h(px(if active { 52.0 } else { 42.0 }))
+                .py(px(3.))
                 .px(px(6.))
-                .rounded(px(3.))
-                .bg(if active { rgb(0x444444) } else { rgb(0x181818) })
-                .text_size(if active { px(13.) } else { px(12.) })
+                .rounded(px(4.))
+                .bg(if active { rgb(0x3c3c3c) } else { rgb(0x181818) })
                 .text_color(white())
                 .cursor(gpui::CursorStyle::PointingHand)
                 .on_click(move |_, _, cx| {
@@ -44,7 +51,7 @@ pub fn render_list(state: &AppState) -> impl IntoElement {
                     });
                     cx.refresh_windows();
                 })
-            .child(div().w(px(14.)).text_size(px(12.)).child(if is_cur { "●" } else { "" }))
+            .child(div().w(px(12.)).text_size(px(12.)).child(if is_cur { "●" } else { "" }))
             .child(
                     // 命中区域放大到 26×26，内部绘制 16×16 方框，点击更顺手
                     div()
@@ -84,10 +91,28 @@ pub fn render_list(state: &AppState) -> impl IntoElement {
             )
             .child(
                 div()
+                    .flex()
+                    .flex_col()
                     .flex_1()
+                    .min_w(px(0.))
+                    .gap(px(1.))
                     .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(name),
+                    .child(
+                        div()
+                            .text_size(if active { px(13.) } else { px(12.) })
+                            .text_color(white())
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(gpui::rgb(0x9f9f9f))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(subtitle),
+                    ),
             );
 
         if active {
@@ -95,7 +120,7 @@ pub fn render_list(state: &AppState) -> impl IntoElement {
                 .child(icon_button("设", state_act(move |s, _| {
                     s.cur_index = Some(idx);
                     s.program_view = ProgramView::Editor;
-                    s.editor_section = crate::ui::state::EditorSection::Info;
+                    s.editor_section = crate::ui::state::EditorSection::Wallpaper;
                     s.start_preview();
                 })))
                 .child(icon_button("用", state_apply(Some(idx))))
@@ -197,7 +222,7 @@ pub fn render_list(state: &AppState) -> impl IntoElement {
             if s.preview.is_some() { s.stop_preview(); } else { s.start_preview(); }
         })));
 
-    toolbar = toolbar.child(button("还原壁纸", state_act(|s, _| s.restore_original_wallpaper())));
+    toolbar = toolbar.child(button("还原壁纸", state_act(|s, _| s.open_restore_panel())));
 
     let hint_text = if preview_on {
         "桌面预览中：直接按住桌面上的月历/短语拖动位置，拖边缘可缩放；调好后点「应用到桌面」固化到壁纸（退出程序会还原原壁纸）。"
@@ -211,7 +236,7 @@ pub fn render_list(state: &AppState) -> impl IntoElement {
         .w_full()
         .gap(px(4.))
         .child(crate::ui::widgets::hint(hint_text))
-        .child(crate::ui::widgets::hint("行首勾选框仅用于「主题幻灯片」轮换；桌面显示哪个方案由「应用到桌面」决定。"))
+        .child(crate::ui::widgets::hint("点方案行内「设」可查看/管理该方案壁纸（添加、换图、删除、选用）；行首勾选框仅用于「主题幻灯片」轮换，桌面显示哪个方案由「应用到桌面」决定。"))
         .child(col)
         .child(toolbar)
 }
