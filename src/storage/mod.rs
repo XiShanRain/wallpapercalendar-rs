@@ -6,4 +6,4 @@ pub use json_store::{
     import_program, import_programs, load_config, resolve_image_from, save_config,
     store_image,
 };
-pub use thumbs::thumb_for;
+pub use thumbs::{ThumbState, thumb_state};

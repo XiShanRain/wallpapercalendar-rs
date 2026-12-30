@@ -6,7 +6,6 @@ use crate::model::{
     Wallpaper, WallpaperSetting,
 };
 use crate::render::canvas::Canvas;
-use crate::render::shadow::resize_high_quality;
 use image::{RgbaImage, imageops::overlay};
 use std::path::Path;
 
@@ -105,10 +104,18 @@ pub fn build_wallpaper_image(
         }
         _ => return canvas.img,
     };
-    let Ok(src) = image::open(&src_path) else { return canvas.img };
-    let src = src.to_rgba8();
+    let src = match crate::render::cache::load_source(&src_path) {
+        Some(s) => s,
+        None => return canvas.img,
+    };
     let t = trans_and_size(src.width() as i32, src.height() as i32, tw, th, &setting);
-    let drawn = resize_high_quality(&src, t.w.max(1) as u32, t.h.max(1) as u32);
+    // 已解码/已缩放结果走缓存：反复切换对齐方式或刷新预览时无需重新解码与缩放
+    let drawn = crate::render::cache::resize_source(
+        &src_path,
+        &src,
+        t.w.max(1) as u32,
+        t.h.max(1) as u32,
+    );
 
     if setting.wallpaper_style == EnumWallpaperStyle::KeepSize
         && setting.wallpaper_alignment == EnumWallpaperAlignment::Spelling
@@ -117,13 +124,13 @@ pub fn build_wallpaper_image(
         while cur_h < th {
             let mut cur_w = 0;
             while cur_w < tw {
-                overlay(&mut canvas.img, &drawn, cur_w as i64, cur_h as i64);
+                overlay(&mut canvas.img, drawn.as_ref(), cur_w as i64, cur_h as i64);
                 cur_w += src.width() as i32;
             }
             cur_h += src.height() as i32;
         }
     } else {
-        overlay(&mut canvas.img, &drawn, t.x as i64, t.y as i64);
+        overlay(&mut canvas.img, drawn.as_ref(), t.x as i64, t.y as i64);
     }
     canvas.img
 }

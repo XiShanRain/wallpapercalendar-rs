@@ -68,18 +68,15 @@ pub fn state_result(f: impl Fn(&mut AppState) -> anyhow::Result<()> + 'static) -
     })
 }
 
-/// 应用当前方案到桌面壁纸（可先切换选中项）；成功/失败均在底部消息条反馈
+/// 应用当前方案到桌面壁纸（可先切换选中项）；实际合成与设置壁纸在后台线程执行，成功/失败均在底部消息条反馈
 pub fn state_apply(idx: Option<usize>) -> Action {
     act(move |cx| {
-        let result = cx.update_global(|state: &mut AppState, _| {
+        cx.update_global(|state: &mut AppState, _| {
             if let Some(i) = idx {
                 state.cur_index = Some(i);
             }
-            state.apply_current()
+            state.apply_current_async();
         });
-        if let Err(e) = result {
-            cx.update_global(|state: &mut AppState, _| state.notify_msg(format!("{e:#}")));
-        }
         cx.refresh_windows();
     })
 }

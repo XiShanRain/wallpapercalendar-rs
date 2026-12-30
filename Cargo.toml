@@ -39,3 +39,11 @@ unicode-segmentation = "1"
 [patch.crates-io]
 gpui-macros = { path = "vendor/gpui-macros" }
 gpui = { path = "vendor/gpui" }
+
+# 调试构建也启用优化：壁纸缩放/文字光栅化/阴影模糊等 CPU 渲染在 debug 默认 opt-level=0 下会慢上百倍，
+# 直接导致点击按钮（对齐、应用、预览等）卡顿。自身 crate 用 O2，依赖用 O3（debug 信息仍保留）。
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3

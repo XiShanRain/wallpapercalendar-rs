@@ -1,24 +1,27 @@
 //! P5：Win32 桌面分层浮窗等价复刻（对应 C# `frmPreview` / `AlphaForm`）
 //!
-//! - 临时替换各显示器壁纸为仅背景图 `MyWallPaperTmp_<i>.bmp`
-//! - 每个元素（月历 / 心情短语 / 节日短语）一个 `WS_EX_LAYERED` 透明浮窗，
-//!   `SetParent` 到 `Progman` 桌面底层，`UpdateLayeredWindow` 绘制 CPU 合成 RGBA
-//! - 拖动窗口自动重判所属显示器并写回相对 Location；边缘拖动缩放写回 Size
-//! - 退出预览时销毁浮窗并还原原壁纸
+//! 为保持界面点击即时响应，所有耗时的 CPU 渲染（背景图解码/缩放、月历/短语绘制、BMP 编码、
+//! 设置桌面壁纸）都在后台预览线程完成；主线程只负责创建/移动分层窗口和更新已渲染好的位图。
 
-use crate::model::{Program, ProgramsGroup, collect_festivals};
+use crate::model::{
+    ElementBase, Festivals, Program, ProgramsGroup, WallpaperSetting, collect_festivals,
+};
 use crate::render::compose::render_calendar_element;
 use crate::render::phrase::{build_festival_phrase, build_mood_phrase};
 use crate::render::wallpaper::build_wallpaper_image;
 use crate::storage::Paths;
-use crate::system::monitors::{Monitor, enumerate_monitors};
-use crate::system::wallpaper_win::{get_wallpapers, restore_wallpapers, set_wallpaper};
+use crate::system::monitors::{Monitor, enumerate_monitors, match_desktop_wallpaper_ids};
+use crate::system::wallpaper_win::{
+    com_desktop_wallpaper, get_wallpapers, monitor_rects, restore_wallpapers, set_wallpaper,
+};
 use anyhow::Result;
-use chrono::Local;
+use chrono::{Local, NaiveDate};
 use image::RgbaImage;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
@@ -26,6 +29,7 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection,
     DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, DIB_USAGE,
 };
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -34,8 +38,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_SIZEWE, LoadCursorW, MA_NOACTIVATE, RegisterClassW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor,
     SetWindowLongPtrW, SetWindowPos, ULW_ALPHA, UpdateLayeredWindow, WM_CAPTURECHANGED, WM_DESTROY,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOVE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_SETCURSOR, WM_SIZE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
-    WS_VISIBLE, GWLP_USERDATA,
+    WM_NCHITTEST, WM_SETCURSOR, WM_SIZE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_POPUP, WS_VISIBLE, GWLP_USERDATA,
 };
 
 const CLASS_NAME: windows::core::PCWSTR = windows::core::w!("WallpaperCalendarPreview");
@@ -59,12 +63,49 @@ pub enum PreviewElementKind {
     FestivalPhrase,
 }
 
+impl PreviewElementKind {
+    fn index(self) -> usize {
+        match self {
+            PreviewElementKind::Calendar => 0,
+            PreviewElementKind::MoodPhrase => 1,
+            PreviewElementKind::FestivalPhrase => 2,
+        }
+    }
+}
+
+const ALL_KINDS: [PreviewElementKind; 3] = [
+    PreviewElementKind::Calendar,
+    PreviewElementKind::MoodPhrase,
+    PreviewElementKind::FestivalPhrase,
+];
+
 #[derive(Debug, Clone)]
 pub struct PreviewChange {
     pub kind: PreviewElementKind,
     pub device: String,
     pub location: (i32, i32),
     pub size: (i32, i32),
+}
+
+/// 主线程需要的三个元素最新属性（可见性/位置/尺寸/所属显示器），由当前方案构造
+pub struct PreviewLayout {
+    bases: [ElementBase; 3],
+}
+
+impl PreviewLayout {
+    pub fn from_program(program: &Program) -> Self {
+        Self {
+            bases: [
+                program.calendar.base().clone(),
+                program.mood_phrase.base.clone(),
+                program.festival_phrase.base.clone(),
+            ],
+        }
+    }
+
+    fn base(&self, kind: PreviewElementKind) -> &ElementBase {
+        &self.bases[kind.index()]
+    }
 }
 
 #[derive(Default)]
@@ -98,7 +139,6 @@ struct PreviewCtx {
     kind: PreviewElementKind,
     shared: Arc<Mutex<PreviewShared>>,
     monitors: Vec<Monitor>,
-    render: Arc<dyn Fn((i32, i32)) -> RgbaImage + Send + Sync>,
     drag: Option<DragState>,
 }
 
@@ -184,8 +224,7 @@ unsafe extern "system" fn preview_wndproc(
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
-        // 桌面浮窗是顶层 WS_POPUP 窗口（不再作为 Progman 子窗口，避免子窗口无法拖动/缩放与跨屏被裁剪），
-        // 因此手动处理鼠标按下、拖动移动/缩放、抬起，行为与 C# AlphaForm 的 MouseDown/Move/Up 一致。
+        // 桌面浮窗是顶层 WS_POPUP 窗口，手动处理鼠标按下、拖动移动/缩放、抬起
         WM_LBUTTONDOWN => {
             if let Some(ctx) = PreviewCtx::from_hwnd(hwnd) {
                 let mut rc = RECT::default();
@@ -264,11 +303,8 @@ unsafe extern "system" fn preview_wndproc(
                         }
                         None => (String::new(), (rc.left, rc.top)),
                     };
-                    // 尺寸变化时重新渲染元素图像；位置变化仅同步坐标
-                    if msg == WM_SIZE {
-                        let img = (ctx.render)((w, h));
-                        let _ = update_layered_window(hwnd, &img);
-                    }
+                    // 不再在窗口过程里同步重绘元素（尺寸变化会触发大量 WM_SIZE），
+                    // 只记录变更；主线程轮询写回配置后会提交后台重绘任务并更新分层窗口。
                     if let Ok(mut shared) = ctx.shared.lock() {
                         if let Some(last) = shared.pending.iter_mut().find(|c| c.kind == ctx.kind) {
                             *last = PreviewChange { kind: ctx.kind, device, location: loc, size: (w, h) };
@@ -339,7 +375,7 @@ fn update_layered_window(hwnd: HWND, img: &RgbaImage) -> Result<()> {
         for (src, dst) in img.pixels().zip(out.chunks_exact_mut(4)) {
             let a = src[3] as u32;
             if a == 0 {
-                // Alpha=1/255：肉眼不可见，但让分层窗口整块矩形可被鼠标命中（对应 C# BackAlphaValue=1）
+                // Alpha=1/255：肉眼不可见，但让分层窗口整块矩形可被鼠标命中
                 dst[0] = 0;
                 dst[1] = 0;
                 dst[2] = 0;
@@ -372,57 +408,6 @@ fn update_layered_window(hwnd: HWND, img: &RgbaImage) -> Result<()> {
     Ok(())
 }
 
-type RenderFn = Arc<dyn Fn((i32, i32)) -> RgbaImage + Send + Sync>;
-
-fn build_render_fns(
-    program: &Program,
-    group: &ProgramsGroup,
-    user: &str,
-    date: chrono::NaiveDate,
-) -> Vec<(PreviewElementKind, RenderFn)> {
-    let festivals = match group.cur_user_programs(user) {
-        Some(p) => p.get_festivals(&group.sys_fextivals, date),
-        None => collect_festivals(&Default::default(), &group.sys_fextivals, &[], date),
-    };
-    let calendar_img_fn: RenderFn = {
-        let cal = program.calendar.clone();
-        let shadow = program.shadow.clone();
-        let festivals_for_cal = festivals.clone();
-        Arc::new(move |size| {
-            let mut cal = cal.clone();
-            cal.base_mut().size.width = size.0.max(10);
-            cal.base_mut().size.height = size.1.max(10);
-            render_calendar_element(&cal, date, date, &festivals_for_cal, &shadow)
-        })
-    };
-    let mood_img_fn: RenderFn = {
-        let phrase = program.mood_phrase.clone();
-        let shadow = program.shadow.clone();
-        Arc::new(move |size| {
-            let mut p = phrase.clone();
-            p.base.size.width = size.0.max(10);
-            p.base.size.height = size.1.max(10);
-            build_mood_phrase(&p, date, &shadow)
-        })
-    };
-    let festival_img_fn: RenderFn = {
-        let phrase = program.festival_phrase.clone();
-        let shadow = program.shadow.clone();
-        let text = festivals.festivals_str(date, true, "\n");
-        Arc::new(move |size| {
-            let mut p = phrase.clone();
-            p.base.size.width = size.0.max(10);
-            p.base.size.height = size.1.max(10);
-            build_festival_phrase(&p, &text, &shadow)
-        })
-    };
-    vec![
-        (PreviewElementKind::Calendar, calendar_img_fn),
-        (PreviewElementKind::MoodPhrase, mood_img_fn),
-        (PreviewElementKind::FestivalPhrase, festival_img_fn),
-    ]
-}
-
 fn find_host_monitor<'a>(monitors: &'a [Monitor], device_name: &str) -> Option<&'a Monitor> {
     monitors
         .iter()
@@ -431,13 +416,330 @@ fn find_host_monitor<'a>(monitors: &'a [Monitor], device_name: &str) -> Option<&
         .or_else(|| monitors.first())
 }
 
+// ---------------------------------------------------------------------------
+// 后台渲染线程：负责所有耗时 CPU 工作与临时壁纸写入/设置
+// ---------------------------------------------------------------------------
+
+struct PreviewJob {
+    seq: u64,
+    program: Program,
+    festivals: Festivals,
+    date: NaiveDate,
+    asset_root: PathBuf,
+    wallpaper_dir: PathBuf,
+    monitors: Vec<Monitor>,
+}
+
+struct ElementImage {
+    kind: PreviewElementKind,
+    image: Arc<RgbaImage>,
+    img_id: u64,
+}
+
+struct PreviewOutcome {
+    seq: u64,
+    /// 本次确实重新生成并设置了临时壁纸时携带文件列表（仅用于调试/后续清理）
+    #[allow(dead_code)]
+    wallpaper_files: Option<Vec<PathBuf>>,
+    elements: Vec<ElementImage>,
+}
+
+enum PreviewMsg {
+    Done(PreviewOutcome),
+}
+
+#[derive(Default)]
+struct WorkerState {
+    wallpaper_sig: Option<Vec<(String, i32, i32, WallpaperSetting)>>,
+    tmp_files: Vec<PathBuf>,
+    elements: [Option<(String, u64, Arc<RgbaImage>)>; 3],
+    next_img_id: u64,
+}
+
+fn wallpaper_signature(
+    program: &Program,
+    monitors: &[Monitor],
+) -> Vec<(String, i32, i32, WallpaperSetting)> {
+    monitors
+        .iter()
+        .map(|m| {
+            (
+                m.device_name.clone(),
+                m.width,
+                m.height,
+                program.wallpaper.effective_setting(&m.device_name),
+            )
+        })
+        .collect()
+}
+
+fn element_key(
+    kind: PreviewElementKind,
+    program: &Program,
+    festivals: &Festivals,
+    date: NaiveDate,
+) -> String {
+    let ds = date.to_string();
+    let res = match kind {
+        PreviewElementKind::Calendar => {
+            serde_json::to_string(&(&program.calendar, &program.shadow, &ds, festivals))
+        }
+        PreviewElementKind::MoodPhrase => {
+            serde_json::to_string(&(&program.mood_phrase, &program.shadow, &ds))
+        }
+        PreviewElementKind::FestivalPhrase => {
+            serde_json::to_string(&(&program.festival_phrase, &program.shadow, &ds, festivals))
+        }
+    };
+    res.unwrap_or_default()
+}
+
+fn element_visible(kind: PreviewElementKind, program: &Program) -> bool {
+    match kind {
+        PreviewElementKind::Calendar => program.calendar.base().visible,
+        PreviewElementKind::MoodPhrase => program.mood_phrase.base.visible,
+        PreviewElementKind::FestivalPhrase => program.festival_phrase.base.visible,
+    }
+}
+
+fn render_element(
+    kind: PreviewElementKind,
+    program: &Program,
+    date: NaiveDate,
+    festivals: &Festivals,
+    festival_text: &str,
+) -> RgbaImage {
+    match kind {
+        PreviewElementKind::Calendar => {
+            render_calendar_element(&program.calendar, date, date, festivals, &program.shadow)
+        }
+        PreviewElementKind::MoodPhrase => build_mood_phrase(&program.mood_phrase, date, &program.shadow),
+        PreviewElementKind::FestivalPhrase => {
+            build_festival_phrase(&program.festival_phrase, festival_text, &program.shadow)
+        }
+    }
+}
+
+fn process_job(
+    state: &mut WorkerState,
+    job: PreviewJob,
+    cancel: &AtomicBool,
+    latest: &AtomicU64,
+    out: &Sender<PreviewMsg>,
+) {
+    let is_stale = || cancel.load(Ordering::SeqCst) || job.seq < latest.load(Ordering::SeqCst);
+    if is_stale() {
+        return;
+    }
+
+    let mut wallpaper_files: Option<Vec<PathBuf>> = None;
+    let sig = wallpaper_signature(&job.program, &job.monitors);
+    if state.wallpaper_sig.as_ref() != Some(&sig) {
+        let dw = com_desktop_wallpaper();
+        let rects = dw.as_ref().map(monitor_rects).unwrap_or_default();
+        let ids = match_desktop_wallpaper_ids(&job.monitors, &rects);
+        let mut rendered: Vec<(PathBuf, String)> = Vec::with_capacity(job.monitors.len());
+        let mut ok = true;
+        for (i, m) in job.monitors.iter().enumerate() {
+            if is_stale() {
+                return;
+            }
+            let img = build_wallpaper_image(
+                &job.program.wallpaper,
+                job.date,
+                m.size(),
+                &m.device_name,
+                &job.asset_root,
+            );
+            let path = job.wallpaper_dir.join(format!("MyWallPaperTmp_{i}.bmp"));
+            match img.save(&path) {
+                Ok(()) => rendered.push((path, ids.get(i).cloned().unwrap_or_default())),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            for (path, id) in &rendered {
+                if is_stale() {
+                    return;
+                }
+                let _ = set_wallpaper(
+                    &path.to_string_lossy(),
+                    if id.is_empty() { None } else { Some(id.as_str()) },
+                );
+            }
+            let files: Vec<PathBuf> = rendered.into_iter().map(|(p, _)| p).collect();
+            for old in stale_tmp_files(&state.tmp_files, &files) {
+                let _ = std::fs::remove_file(old);
+            }
+            state.tmp_files = files.clone();
+            state.wallpaper_sig = Some(sig);
+            wallpaper_files = Some(files);
+        }
+    }
+
+    if is_stale() {
+        return;
+    }
+
+    let festival_text = job.festivals.festivals_str(job.date, true, "\n");
+    let mut elements: Vec<ElementImage> = Vec::new();
+    for kind in ALL_KINDS {
+        if is_stale() {
+            return;
+        }
+        if !element_visible(kind, &job.program) {
+            continue;
+        }
+        let key = element_key(kind, &job.program, &job.festivals, job.date);
+        let idx = kind.index();
+        let (img_id, img) = match &state.elements[idx] {
+            Some((old_key, id, cached)) if *old_key == key => (*id, Arc::clone(cached)),
+            _ => {
+                let image = Arc::new(render_element(
+                    kind,
+                    &job.program,
+                    job.date,
+                    &job.festivals,
+                    &festival_text,
+                ));
+                state.next_img_id += 1;
+                let id = state.next_img_id;
+                state.elements[idx] = Some((key, id, Arc::clone(&image)));
+                (id, image)
+            }
+        };
+        elements.push(ElementImage { kind, image: img, img_id });
+    }
+
+    if is_stale() {
+        return;
+    }
+    let _ = out.send(PreviewMsg::Done(PreviewOutcome {
+        seq: job.seq,
+        wallpaper_files,
+        elements,
+    }));
+}
+
+struct PreviewWorker {
+    tx: Option<Sender<PreviewJob>>,
+    handle: Option<JoinHandle<()>>,
+    cancel: Arc<AtomicBool>,
+    latest: Arc<AtomicU64>,
+    next_seq: u64,
+}
+
+impl PreviewWorker {
+    fn spawn(out: Sender<PreviewMsg>) -> Self {
+        let (tx, rx) = mpsc::channel::<PreviewJob>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let latest = Arc::new(AtomicU64::new(0));
+        let c = Arc::clone(&cancel);
+        let l = Arc::clone(&latest);
+        let handle = std::thread::Builder::new()
+            .name("wpc-preview".into())
+            .spawn(move || {
+                // 后台线程也要初始化 COM 才能使用 IDesktopWallpaper 设置各显示器壁纸
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                }
+                let mut state = WorkerState::default();
+                loop {
+                    let mut job = match rx.recv() {
+                        Ok(j) => j,
+                        Err(_) => break,
+                    };
+                    // 连续快速点击时只渲染最新的状态，丢弃排队中的中间状态
+                    while let Ok(newer) = rx.try_recv() {
+                        job = newer;
+                    }
+                    if c.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if job.seq < l.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    process_job(&mut state, job, &c, &l, &out);
+                    if c.load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+            })
+            .ok();
+        Self {
+            tx: Some(tx),
+            handle,
+            cancel,
+            latest,
+            next_seq: 0,
+        }
+    }
+
+    fn submit(&mut self, mut job: PreviewJob) -> u64 {
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        job.seq = seq;
+        self.latest.store(seq, Ordering::SeqCst);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(job);
+        }
+        seq
+    }
+
+    fn latest(&self) -> u64 {
+        self.latest.load(Ordering::SeqCst)
+    }
+
+    fn stop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn cleanup_tmp_files(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("MyWallPaperTmp_") && name.ends_with(".bmp") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn festivals_for(group: &ProgramsGroup, user: &str, date: NaiveDate) -> Festivals {
+    match group.cur_user_programs(user) {
+        Some(p) => p.get_festivals(&group.sys_fextivals, date),
+        None => collect_festivals(&Default::default(), &group.sys_fextivals, &[], date),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 预览会话（主线程持有）：管理浮窗 HWND 与后台线程通信
+// ---------------------------------------------------------------------------
+
+struct PreviewEntry {
+    kind: PreviewElementKind,
+    hwnd: HWND,
+    ctx: Box<PreviewCtx>,
+    img_id: u64,
+    img_size: (u32, u32),
+}
+
 pub struct PreviewSession {
     backups: Vec<(String, String)>,
-    entries: Vec<(PreviewElementKind, HWND, Box<PreviewCtx>)>,
-    tmp_files: Vec<std::path::PathBuf>,
+    entries: Vec<PreviewEntry>,
     monitors: Vec<Monitor>,
-    last_wallpaper: crate::model::Wallpaper,
     pub shared: Arc<Mutex<PreviewShared>>,
+    worker: PreviewWorker,
+    rx: Receiver<PreviewMsg>,
+    wallpaper_dir: PathBuf,
 }
 
 impl PreviewSession {
@@ -450,81 +752,69 @@ impl PreviewSession {
         ensure_class();
         let date = Local::now().date_naive();
         let monitors = enumerate_monitors();
-        let asset_root = paths.config_path.parent().unwrap_or_else(|| Path::new("."));
+        let asset_root = paths.config_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         let backups = get_wallpapers();
         std::fs::create_dir_all(&paths.wallpaper_dir)?;
-
-        let tmp_files = Self::apply_tmp_wallpapers(program, &monitors, asset_root, paths.wallpaper_dir.clone())?;
+        cleanup_tmp_files(&paths.wallpaper_dir);
 
         let shared = Arc::new(Mutex::new(PreviewShared::default()));
-        let mut entries = Vec::new();
-        let render_fns = build_render_fns(program, group, user, date);
-
-        let bases = [
-            (PreviewElementKind::Calendar, program.calendar.base()),
-            (PreviewElementKind::MoodPhrase, &program.mood_phrase.base),
-            (PreviewElementKind::FestivalPhrase, &program.festival_phrase.base),
-        ];
-        for (kind, base) in bases {
-            if !base.visible { continue; }
-            if let Some(render_fn) = render_fns.iter().find(|(k, _)| *k == kind).map(|(_, f)| f.clone()) {
-                if let Some(entry) = Self::create_entry(kind, &base, render_fn, &monitors, &shared)? {
-                    entries.push(entry);
-                }
-            }
-        }
-
+        let (tx_out, rx) = mpsc::channel();
+        let mut worker = PreviewWorker::spawn(tx_out);
+        let festivals = festivals_for(group, user, date);
+        let job = PreviewJob {
+            seq: 0,
+            program: program.clone(),
+            festivals,
+            date,
+            asset_root,
+            wallpaper_dir: paths.wallpaper_dir.clone(),
+            monitors: monitors.clone(),
+        };
+        worker.submit(job);
         Ok(Self {
             backups,
-            entries,
-            tmp_files,
+            entries: Vec::new(),
             monitors,
-            last_wallpaper: program.wallpaper.clone(),
             shared,
+            worker,
+            rx,
+            wallpaper_dir: paths.wallpaper_dir.clone(),
         })
     }
 
-    fn apply_tmp_wallpapers(
-        program: &Program,
-        monitors: &[Monitor],
-        asset_root: &Path,
-        wallpaper_dir: std::path::PathBuf,
-    ) -> Result<Vec<std::path::PathBuf>> {
-        let dw_rects = crate::system::wallpaper_win::com_desktop_wallpaper()
-            .map(|dw| crate::system::wallpaper_win::monitor_rects(&dw))
-            .unwrap_or_default();
-        let mut tmp_files = Vec::new();
-        let ids = crate::system::monitors::match_desktop_wallpaper_ids(monitors, &dw_rects);
-        for (i, m) in monitors.iter().enumerate() {
-            let img = build_wallpaper_image(&program.wallpaper, Local::now().date_naive(), m.size(), &m.device_name, asset_root);
-            let path = wallpaper_dir.join(format!("MyWallPaperTmp_{i}.bmp"));
-            img.save(&path)?;
-            tmp_files.push(path.clone());
-            let id = ids.get(i).map(|s| s.as_str()).unwrap_or("");
-            set_wallpaper(&path.to_string_lossy(), if id.is_empty() { None } else { Some(id) })?;
+    fn rect_for(&self, base: &ElementBase) -> (i32, i32, i32, i32) {
+        let w = base.size.width.max(10);
+        let h = base.size.height.max(10);
+        match find_host_monitor(&self.monitors, &base.monitor_device_name) {
+            Some(m) => (m.left + base.location.x, m.top + base.location.y, w, h),
+            None => (base.location.x, base.location.y, w, h),
         }
-        Ok(tmp_files)
+    }
+
+    fn destroy_entry(&mut self, kind: PreviewElementKind) {
+        if let Some(idx) = self.entries.iter().position(|e| e.kind == kind) {
+            let entry = self.entries.remove(idx);
+            unsafe {
+                SetWindowLongPtrW(entry.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(entry.hwnd);
+            }
+        }
     }
 
     fn create_entry(
+        &mut self,
         kind: PreviewElementKind,
-        base: &crate::model::ElementBase,
-        render_fn: RenderFn,
-        monitors: &[Monitor],
-        shared: &Arc<Mutex<PreviewShared>>,
-    ) -> Result<Option<(PreviewElementKind, HWND, Box<PreviewCtx>)>> {
-        let Some(host) = find_host_monitor(monitors, &base.monitor_device_name) else {
-            return Ok(None);
-        };
-        let w = base.size.width.max(10);
-        let h = base.size.height.max(10);
-        let x = host.left + base.location.x;
-        let y = host.top + base.location.y;
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        image: &RgbaImage,
+        img_id: u64,
+    ) -> Result<()> {
         let ctx = Box::new(PreviewCtx {
             kind,
-            shared: shared.clone(),
-            monitors: monitors.to_vec(),
-            render: render_fn,
+            shared: Arc::clone(&self.shared),
+            monitors: self.monitors.clone(),
             drag: None,
         });
         let hwnd = unsafe {
@@ -536,85 +826,127 @@ impl PreviewSession {
                 x, y, w, h,
                 None,
                 None,
-                GetModuleHandleW(None).ok().map(|m| windows::Win32::Foundation::HINSTANCE(m.0)),
+                GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0)),
                 None,
             )
         }?;
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*ctx as *const PreviewCtx) as isize); }
-        let img = (ctx.render)((w, h));
-        update_layered_window(hwnd, &img)?;
+        update_layered_window(hwnd, image)?;
         // 顶层分层窗口放到 z 序底部：平时贴在桌面上，被其它应用窗口自然遮盖，
         // 不抢占焦点（WS_EX_NOACTIVATE + WM_MOUSEACTIVATE），并可跨显示器自由拖动。
         let _ = unsafe { SetWindowPos(hwnd, Some(HWND_BOTTOM), x, y, w, h, SWP_NOACTIVATE) };
-        Ok(Some((kind, hwnd, ctx)))
+        self.entries.push(PreviewEntry {
+            kind,
+            hwnd,
+            ctx,
+            img_id,
+            img_size: image.dimensions(),
+        });
+        Ok(())
     }
 
-    /// 对应 C# `PropertyChanged -> DataToForm()`：原地刷新图像/位置/尺寸与临时壁纸，不重置原壁纸备份
+    fn apply_outcome(&mut self, out: PreviewOutcome, layout: Option<&PreviewLayout>) {
+        let _ = out.wallpaper_files;
+        for elem in out.elements {
+            let base = layout.map(|l| l.base(elem.kind));
+            if let Some(b) = base {
+                if !b.visible {
+                    self.destroy_entry(elem.kind);
+                    continue;
+                }
+            }
+            let dims = elem.image.dimensions();
+            let (x, y, w, h) = match base {
+                Some(b) => self.rect_for(b),
+                None => (0, 0, dims.0 as i32, dims.1 as i32),
+            };
+            if let Some(entry) = self.entries.iter_mut().find(|e| e.kind == elem.kind) {
+                if entry.img_id != elem.img_id || entry.img_size != dims {
+                    let _ = update_layered_window(entry.hwnd, &elem.image);
+                    entry.img_id = elem.img_id;
+                    entry.img_size = dims;
+                }
+                let _ = unsafe {
+                    SetWindowPos(
+                        entry.hwnd, None, x, y, w, h,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    )
+                };
+            } else {
+                let _ = self.create_entry(elem.kind, x, y, w, h, &elem.image, elem.img_id);
+            }
+        }
+    }
+
+    /// 主线程轮询后台渲染结果并应用到分层窗口（只做 GDI 位图更新与窗口移动，不阻塞）
+    pub fn poll(&mut self, layout: Option<&PreviewLayout>) -> bool {
+        let mut changed = false;
+        loop {
+            match self.rx.try_recv() {
+                Ok(PreviewMsg::Done(out)) => {
+                    // 已经有更新的任务在排队/渲染时，直接丢弃旧结果
+                    if out.seq < self.worker.latest() {
+                        continue;
+                    }
+                    self.apply_outcome(out, layout);
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        if let Some(layout) = layout {
+            for kind in ALL_KINDS {
+                if !layout.base(kind).visible {
+                    self.destroy_entry(kind);
+                }
+            }
+        }
+        changed
+    }
+
+    /// 对应 C# `PropertyChanged -> DataToForm()`：只做立即可完成的位置/可见性同步，
+    /// 然后在后台线程重新渲染图像与临时壁纸（不阻塞 UI）
     pub fn refresh(&mut self, program: &Program, group: &ProgramsGroup, user: &str, paths: &Paths) {
         let date = Local::now().date_naive();
         let asset_root = paths.config_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-        if program.wallpaper != self.last_wallpaper {
-            // 注意：新临时壁纸沿用 MyWallPaperTmp_<i>.bmp 文件名并直接覆盖写入，
-            // 因此只能在写入成功后清理“新列表之外”的旧文件，不能先写新文件再把同路径的旧文件删掉，
-            // 否则刚设置好的预览壁纸会被立刻删除，桌面看起来毫无变化（副屏壁纸尤其明显）。
-            if let Ok(files) = Self::apply_tmp_wallpapers(program, &self.monitors, &asset_root, paths.wallpaper_dir.clone()) {
-                for f in stale_tmp_files(&self.tmp_files, &files) {
-                    let _ = std::fs::remove_file(f);
-                }
-                self.tmp_files = files;
-                self.last_wallpaper = program.wallpaper.clone();
-            }
-        }
-
-        let render_fns = build_render_fns(program, group, user, date);
-        let bases = [
-            (PreviewElementKind::Calendar, program.calendar.base()),
-            (PreviewElementKind::MoodPhrase, &program.mood_phrase.base),
-            (PreviewElementKind::FestivalPhrase, &program.festival_phrase.base),
-        ];
-        for (kind, base) in bases {
-            let render_fn = render_fns.iter().find(|(k, _)| *k == kind).map(|(_, f)| f.clone());
-            let existing = self.entries.iter().position(|(k, _, _)| *k == kind);
+        let festivals = festivals_for(group, user, date);
+        // 立即同步窗口位置/尺寸与可见性（SetWindowPos 很轻）
+        let layout = PreviewLayout::from_program(program);
+        for kind in ALL_KINDS {
+            let base = layout.base(kind);
             if !base.visible {
-                if let Some(idx) = existing {
-                    let (_, hwnd, _) = self.entries.remove(idx);
-                    unsafe {
-                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                        let _ = DestroyWindow(hwnd);
-                    }
-                }
+                self.destroy_entry(kind);
                 continue;
             }
-            let Some(render_fn) = render_fn else { continue };
-            if let Some(idx) = existing {
-                let w = base.size.width.max(10);
-                let h = base.size.height.max(10);
-                let (x, y) = match find_host_monitor(&self.monitors, &base.monitor_device_name) {
-                    Some(host) => (host.left + base.location.x, host.top + base.location.y),
-                    None => (base.location.x, base.location.y),
+            if let Some(entry) = self.entries.iter().find(|e| e.kind == kind) {
+                let (x, y, w, h) = self.rect_for(base);
+                let _ = unsafe {
+                    SetWindowPos(entry.hwnd, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER)
                 };
-                self.entries[idx].2.render = render_fn;
-                let img = (self.entries[idx].2.render)((w, h));
-                let hwnd = self.entries[idx].1;
-                let _ = update_layered_window(hwnd, &img);
-                let _ = unsafe { SetWindowPos(hwnd, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER) };
-            } else if let Ok(Some(entry)) = Self::create_entry(kind, base, render_fn, &self.monitors, &self.shared) {
-                self.entries.push(entry);
             }
         }
+        let job = PreviewJob {
+            seq: 0,
+            program: program.clone(),
+            festivals,
+            date,
+            asset_root,
+            wallpaper_dir: self.wallpaper_dir.clone(),
+            monitors: self.monitors.clone(),
+        };
+        self.worker.submit(job);
     }
 
     pub fn stop(&mut self) {
-        for (_, hwnd, _) in self.entries.drain(..) {
+        self.worker.stop();
+        for entry in self.entries.drain(..) {
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(hwnd);
+                SetWindowLongPtrW(entry.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(entry.hwnd);
             }
         }
         let _ = restore_wallpapers(&self.backups);
-        for f in self.tmp_files.drain(..) {
-            let _ = std::fs::remove_file(f);
-        }
+        cleanup_tmp_files(&self.wallpaper_dir);
     }
 }
 
@@ -623,4 +955,3 @@ impl Drop for PreviewSession {
         self.stop();
     }
 }
-

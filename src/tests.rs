@@ -391,7 +391,7 @@ fn wallpaper_library_migration_and_operations() {
 
 #[test]
 fn wallpaper_backup_legacy_and_snapshot_and_thumb() {
-    use crate::storage::thumb_for;
+    use crate::storage::thumbs::thumb_for;
     use crate::system::backup::{
         backup_files_dir, backup_path, load_backup, resolve_entry_file, restore_original_wallpaper,
         BackupEntry, WallpaperBackup,

@@ -215,9 +215,7 @@ pub fn render_list(state: &AppState) -> impl IntoElement {
             }
             Ok(())
         })))
-        .child(button("主题", ui_task_err(|cx| {
-            cx.update_global(|s: &mut AppState, _| s.toggle_theme())
-        })))
+        .child(button("主题", state_act(|s, _| s.toggle_theme_async())))
         .child(button(if preview_on { "结束预览" } else { "位置预览" }, state_act(|s, _| {
             if s.preview.is_some() { s.stop_preview(); } else { s.start_preview(); }
         })));

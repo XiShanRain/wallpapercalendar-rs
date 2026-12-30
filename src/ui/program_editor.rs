@@ -243,9 +243,10 @@ pub fn render_editor(inputs: &EditorInputs, state: &AppState) -> impl IntoElemen
                 let active = program.wallpaper.is_item_active(item);
                 let is_cur_device = item.device == device;
                 let abs = crate::storage::resolve_image_from(root, &item.image_path);
-                let thumb = crate::storage::thumb_for(&state.paths, &abs);
+                // 缓存未命中时后台生成缩略图，不阻塞界面渲染
+                let thumb = crate::storage::thumb_state(&state.paths, &abs);
                 let thumb_el = match thumb {
-                    Some(t) => gpui::img(t)
+                    crate::storage::ThumbState::Ready(t) => gpui::img(t)
                         .w(px(58.))
                         .h(px(36.))
                         .rounded(px(3.))
@@ -253,7 +254,21 @@ pub fn render_editor(inputs: &EditorInputs, state: &AppState) -> impl IntoElemen
                         .border_color(rgb(0x3a3a3a))
                         .object_fit(gpui::ObjectFit::Cover)
                         .into_any_element(),
-                    None => div()
+                    crate::storage::ThumbState::Pending => div()
+                        .w(px(58.))
+                        .h(px(36.))
+                        .rounded(px(3.))
+                        .border(px(1.))
+                        .border_color(rgb(0x3a3a3a))
+                        .bg(rgb(0x202020))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(9.))
+                        .text_color(gpui::rgb(0xa8a8a8))
+                        .child("…")
+                        .into_any_element(),
+                    crate::storage::ThumbState::Missing => div()
                         .w(px(58.))
                         .h(px(36.))
                         .rounded(px(3.))

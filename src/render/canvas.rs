@@ -7,10 +7,76 @@ use cosmic_text::{
 };
 use image::{RgbaImage, imageops::overlay};
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 thread_local! {
     static FONT_SYSTEM: RefCell<FontSystem> = RefCell::new(FontSystem::new());
     static SWASH_CACHE: RefCell<SwashCache> = RefCell::new(SwashCache::new());
+    /// 字体族是否存在只需查询一次 fontdb，避免每绘制一个字都扫描全部字体面
+    static FAMILY_CACHE: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+}
+
+fn shape(fs: &mut FontSystem, text: &str, style: &FontStyle) -> Buffer {
+    let metrics = Metrics::new(style.size, style.size * 1.35);
+    let mut buffer = Buffer::new(fs, metrics);
+    let has_family = FAMILY_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(v) = cache.get(&style.family) {
+            return *v;
+        }
+        let v = fs
+            .db()
+            .faces()
+            .any(|face| face.families.iter().any(|(name, _)| name.eq_ignore_ascii_case(&style.family)));
+        cache.insert(style.family.clone(), v);
+        v
+    });
+    let mut attrs = Attrs::new()
+        .family(Family::Name(&style.family))
+        .metrics(metrics)
+        .weight(if style.bold { cosmic_text::Weight::BOLD } else { cosmic_text::Weight::NORMAL })
+        .style(if style.italic { cosmic_text::Style::Italic } else { cosmic_text::Style::Normal })
+        .color(cosmic_text::Color::rgba(style.color.r, style.color.g, style.color.b, style.color.a));
+    // fontdb 中不存在指定字体时回退到系统默认中文字体
+    if !has_family {
+        attrs = attrs.family(Family::Name("Microsoft YaHei"));
+    }
+    buffer.set_text(fs, text, &attrs, Shaping::Advanced);
+    buffer.shape_until_scroll(fs, true);
+    buffer
+}
+
+fn buffer_dims(buffer: &Buffer) -> (u32, u32) {
+    let w = buffer.layout_runs().map(|r| r.line_w).fold(0.0f32, f32::max);
+    let h = buffer.layout_runs().map(|r| r.line_height).sum::<f32>();
+    (w.ceil().max(0.0) as u32, h.ceil().max(0.0) as u32)
+}
+
+/// 把已排版好的 Buffer 光栅化到目标图像（一次排版同时用于测量与绘制）
+fn rasterize(
+    dst: &mut RgbaImage,
+    fs: &mut FontSystem,
+    cache: &mut SwashCache,
+    buffer: &Buffer,
+    x: i32,
+    y: i32,
+    color: Rgba,
+) {
+    for run in buffer.layout_runs() {
+        let line_y = run.line_y as i32;
+        for glyph in run.glyphs.iter() {
+            let pg = glyph.physical((0.0, 0.0), 1.0);
+            if let Some(image) = cache.get_image(fs, pg.cache_key).as_ref() {
+                blit_glyph(
+                    dst,
+                    image,
+                    x + pg.x + image.placement.left,
+                    y + line_y + pg.y - image.placement.top,
+                    color,
+                );
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,8 +100,9 @@ impl Canvas {
     pub fn height(&self) -> u32 { self.img.height() }
 
     pub fn clear(&mut self, color: Rgba) {
-        for p in self.img.pixels_mut() {
-            *p = image::Rgba(color.to_array());
+        let px = color.to_array();
+        for chunk in self.img.as_mut().chunks_exact_mut(4) {
+            chunk.copy_from_slice(&px);
         }
     }
 
@@ -186,22 +253,32 @@ impl Canvas {
         v_align: TextAlign,
     ) -> (u32, u32) {
         let (rx, ry, rw, rh) = rect;
-        if text.is_empty() || !style.display || rw <= 0 || rh <= 0 { return (0, 0); }
+        if text.is_empty() || !style.display || rw <= 0 || rh <= 0 {
+            return (0, 0);
+        }
         // 加上 GDI+ DrawString 的少量内边距（约 4% 字号）
         let pad = (style.size * 0.15).round() as i32;
-        let (tw, th) = measure_text(text, style);
-        let tx = match h_align {
-            TextAlign::Near => rx + pad,
-            TextAlign::Center => rx + (rw - tw as i32) / 2,
-            TextAlign::Far => rx + rw - tw as i32 - pad,
-        };
-        let ty = match v_align {
-            TextAlign::Near => ry + pad,
-            TextAlign::Center => ry + (rh - th as i32) / 2,
-            TextAlign::Far => ry + rh - th as i32 - pad,
-        };
-        self.draw_text(tx, ty, text, style);
-        (tw, th)
+        FONT_SYSTEM.with(|fs_cell| {
+            let mut fs = fs_cell.borrow_mut();
+            // 只排版一次：同时得到尺寸并光栅化，避免原先 measure + draw 重复 shaping
+            let buffer = shape(&mut fs, text, style);
+            let (tw, th) = buffer_dims(&buffer);
+            let tx = match h_align {
+                TextAlign::Near => rx + pad,
+                TextAlign::Center => rx + (rw - tw as i32) / 2,
+                TextAlign::Far => rx + rw - tw as i32 - pad,
+            };
+            let ty = match v_align {
+                TextAlign::Near => ry + pad,
+                TextAlign::Center => ry + (rh - th as i32) / 2,
+                TextAlign::Far => ry + rh - th as i32 - pad,
+            };
+            SWASH_CACHE.with(|cache_cell| {
+                let mut cache = cache_cell.borrow_mut();
+                rasterize(&mut self.img, &mut fs, &mut cache, &buffer, tx, ty, style.color);
+            });
+            (tw, th)
+        })
     }
 
     pub fn scale_alpha(&mut self, alpha: u8) {
@@ -216,46 +293,16 @@ impl Canvas {
         if text.is_empty() || !style.display || style.size <= 0.0 || style.color.a == 0 {
             return (0, 0);
         }
-        let (width, height) = self.measure_text(text, style);
         FONT_SYSTEM.with(|fs_cell| {
+            let mut fs = fs_cell.borrow_mut();
+            let buffer = shape(&mut fs, text, style);
+            let dims = buffer_dims(&buffer);
             SWASH_CACHE.with(|cache_cell| {
-                let mut fs = fs_cell.borrow_mut();
                 let mut cache = cache_cell.borrow_mut();
-                let metrics = Metrics::new(style.size, style.size * 1.35);
-                let mut buffer = Buffer::new(&mut fs, metrics);
-                let family = Family::Name(&style.family);
-                let mut attrs = Attrs::new()
-                    .family(family)
-                    .metrics(metrics)
-                    .weight(if style.bold { cosmic_text::Weight::BOLD } else { cosmic_text::Weight::NORMAL })
-                    .style(if style.italic { cosmic_text::Style::Italic } else { cosmic_text::Style::Normal })
-                    .color(cosmic_text::Color::rgba(style.color.r, style.color.g, style.color.b, style.color.a));
-                // fontdb 中不存在指定字体时回退到系统默认中文字体
-                let has_family = fs.db().faces().any(|face|
-                    face.families.iter().any(|(name, _)| name.eq_ignore_ascii_case(&style.family)));
-                if !has_family {
-                    attrs = attrs.family(Family::Name("Microsoft YaHei"));
-                }
-                buffer.set_text(&mut fs, text, &attrs, Shaping::Advanced);
-                buffer.shape_until_scroll(&mut fs, true);
-                for run in buffer.layout_runs() {
-                    let line_y = run.line_y as i32;
-                    for glyph in run.glyphs.iter() {
-                        let pg = glyph.physical((0.0, 0.0), 1.0);
-                        if let Some(image) = cache.get_image(&mut fs, pg.cache_key).as_ref() {
-                            blit_glyph(
-                                &mut self.img,
-                                image,
-                                x + pg.x + image.placement.left,
-                                y + line_y + pg.y - image.placement.top,
-                                style.color,
-                            );
-                        }
-                    }
-                }
+                rasterize(&mut self.img, &mut fs, &mut cache, &buffer, x, y, style.color);
             });
-        });
-        (width, height)
+            dims
+        })
     }
 
     pub fn measure_text(&self, text: &str, style: &FontStyle) -> (u32, u32) {
@@ -300,20 +347,13 @@ fn blit_glyph(dst: &mut RgbaImage, glyph: &SwashImage, x: i32, y: i32, color: Rg
 }
 
 pub fn measure_text(text: &str, style: &FontStyle) -> (u32, u32) {
-    if text.is_empty() || style.size <= 0.0 { return (0, 0); }
+    if text.is_empty() || style.size <= 0.0 {
+        return (0, 0);
+    }
     FONT_SYSTEM.with(|cell| {
         let mut fs = cell.borrow_mut();
-        let metrics = Metrics::new(style.size, style.size * 1.35);
-        let mut buffer = Buffer::new(&mut fs, metrics);
-        let attrs = Attrs::new()
-            .family(Family::Name(&style.family))
-            .metrics(metrics)
-            .weight(if style.bold { cosmic_text::Weight::BOLD } else { cosmic_text::Weight::NORMAL });
-        buffer.set_text(&mut fs, text, &attrs, Shaping::Advanced);
-        buffer.shape_until_scroll(&mut fs, true);
-        let w = buffer.layout_runs().map(|r| r.line_w).fold(0.0f32, f32::max);
-        let h = buffer.layout_runs().map(|r| r.line_height).sum::<f32>();
-        (w.ceil().max(0.0) as u32, h.ceil().max(0.0) as u32)
+        let buffer = shape(&mut fs, text, style);
+        buffer_dims(&buffer)
     })
 }
 

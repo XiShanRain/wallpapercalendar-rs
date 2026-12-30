@@ -51,29 +51,22 @@ impl RootView {
             }))),
         };
 
-        // 预览浮窗拖动/缩放的变更轮询：同步回 AppState 并持久化
+        // 统一的轻量主线程轮询（约 30ms）：
+        // 取回预览拖动结果、预览后台渲染图像、应用/还原/主题/更新检查等后台任务回调以及缩略图生成结果。
+        // 所有耗时渲染都不在主线程执行，因此按钮点击即时响应。
         // 使用 with_window 安全借 App（窗口关闭、App 已释放、正在退出或暂被借用时不 panic）
         cx.spawn(|this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             let mut cx = cx.clone();
             async move {
                 loop {
                     cx.background_executor()
-                        .timer(Duration::from_millis(150))
+                        .timer(Duration::from_millis(30))
                         .await;
                     let updated = cx.with_window(this.entity_id(), |_, app: &mut App| {
-                        let pending = app.try_global::<AppState>().and_then(|s| {
-                            s.preview.as_ref().and_then(|p| {
-                                p.shared.lock().ok().map(|mut m| std::mem::take(&mut m.pending))
-                            })
-                        }).unwrap_or_default();
-                        if pending.is_empty() {
-                            return;
+                        let changed = app.update_global(|s: &mut AppState, _| s.poll_background());
+                        if changed {
+                            app.refresh_windows();
                         }
-                        app.update_global(|s: &mut AppState, _| {
-                            s.apply_preview_changes(pending);
-                            let _ = s.save();
-                        });
-                        app.refresh_windows();
                     });
                     if updated.is_none() && !this.is_upgradable() {
                         break;

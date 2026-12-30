@@ -39,14 +39,12 @@ pub fn render_system(state: &AppState) -> impl IntoElement {
             s.set_switching_mode(next);
         })),
     ));
-    col = col.child(checkbox(prefs.auto_refresh, "0 点自动刷新月历（计划任务）", ui_task_err(|cx| {
-        cx.update_global(|s: &mut AppState, _| {
-            let enabled = !s.programs().map(|p| p.preferences.auto_refresh).unwrap_or(false);
-            s.set_auto_refresh(enabled)
-        })
+    col = col.child(checkbox(prefs.auto_refresh, "0 点自动刷新月历（计划任务）", state_act(|s, _| {
+        let enabled = !s.programs().map(|p| p.preferences.auto_refresh).unwrap_or(false);
+        s.set_auto_refresh_async(enabled);
     })));
-    col = col.child(checkbox(is_use_theme, "Win7 主题幻灯片", ui_task_err(|cx| {
-        cx.update_global(|s: &mut AppState, _| s.toggle_theme())
+    col = col.child(checkbox(is_use_theme, "Win7 主题幻灯片", state_act(|s, _| {
+        s.toggle_theme_async();
     })));
 
     col = col.child(checkbox(prefs.alpha_on_mouse_leave, "鼠标移开后透明", state_act(|s, _| {
@@ -74,17 +72,7 @@ pub fn render_system(state: &AppState) -> impl IntoElement {
         "当前版本",
         hint(format!("v{VERSION}")),
     ));
-    col = col.child(button("立即检查", ui_task_err(|cx| {
-        cx.update_global(|s: &mut AppState, _| s.notify_msg("正在检查更新…"));
-        cx.refresh_windows();
-        let msg = match check_update() {
-            Ok(Some(info)) => info,
-            Ok(None) => "当前版本已经是最新！".into(),
-            Err(e) => format!("检查更新失败：{e}（可在项目主页查看发布）"),
-        };
-        cx.update_global(|s: &mut AppState, _| s.notify_msg(msg));
-        Ok(())
-    })));
+    col = col.child(button("立即检查", state_act(|s, _| s.check_update_async())));
 
     col = col.child(section("关于"));
     col = col.child(
@@ -125,7 +113,7 @@ fn open_url(url: &str) -> anyhow::Result<()> {
 }
 
 /// 对应 `ZmrSoft.ComFunction.CheckUpdate`：拉取 Gitee version.xml 并对比版本号
-fn check_update() -> anyhow::Result<Option<String>> {
+pub(crate) fn check_update() -> anyhow::Result<Option<String>> {
     let xml = ureq::get(VERSION_URL)
         .header("User-Agent", "WallPaperCalendar")
         .call()?

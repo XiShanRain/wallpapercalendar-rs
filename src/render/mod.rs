@@ -5,6 +5,7 @@ pub mod calendar_horizontal;
 pub mod calendar_vertical;
 pub mod calendar_week;
 pub mod canvas;
+pub mod cache;
 pub mod compose;
 pub mod lunar;
 pub mod phrase;

@@ -11,9 +11,14 @@ use crate::system::monitors::{device_display_label, enumerate_monitors};
 use crate::system::registry::set_autorun;
 use crate::system::scheduler::{create_midnight_task, delete_task};
 use crate::system::theme;
-use crate::ui::preview::{PreviewChange, PreviewElementKind, PreviewSession};
+use crate::ui::preview::{PreviewChange, PreviewElementKind, PreviewLayout, PreviewSession};
 use anyhow::Result;
 use chrono::Local;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+/// 后台线程完成后回到主线程执行的回调（用于把结果写回 AppState）
+pub type MainCallback = Box<dyn FnOnce(&mut AppState) + Send>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -47,6 +52,7 @@ pub struct RestorePanelItem {
     pub file_name: String,
     pub source_path: String,
     pub thumb: Option<std::path::PathBuf>,
+    pub thumb_pending: bool,
     pub available: bool,
 }
 
@@ -92,6 +98,13 @@ pub struct AppState {
     pub festival_edit_index: Option<usize>,
     pub preview: Option<PreviewSession>,
     pub restore_panel: Option<RestorePanelState>,
+    pub applying: bool,
+    pub theme_busy: bool,
+    pub checking_update: bool,
+    bg_tx: Sender<MainCallback>,
+    bg_rx: Receiver<MainCallback>,
+    save_dirty: bool,
+    last_save: Instant,
 }
 
 impl AppState {
@@ -111,6 +124,7 @@ impl AppState {
                 _ => None,
             }
         };
+        let (bg_tx, bg_rx) = mpsc::channel();
         Ok(Self {
             paths,
             group,
@@ -130,6 +144,13 @@ impl AppState {
             festival_edit_index: None,
             preview: None,
             restore_panel: None,
+            applying: false,
+            theme_busy: false,
+            checking_update: false,
+            bg_tx,
+            bg_rx,
+            save_dirty: false,
+            last_save: Instant::now(),
         })
     }
 
@@ -163,6 +184,82 @@ impl AppState {
 
     pub fn notify_msg(&mut self, msg: impl Into<String>) {
         self.message = Some(msg.into());
+    }
+
+    /// 在后台线程执行耗时工作，工作结束后把一段回调送回主线程（由 `poll_background` 执行）。
+    /// 闭包内只能使用可 `Send` 的快照数据，不能触碰 GPUI 或 `AppState`。
+    pub fn spawn_bg<F>(&self, work: F)
+    where
+        F: FnOnce() -> MainCallback + Send + 'static,
+    {
+        let tx = self.bg_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("wpc-task".into())
+            .spawn(move || {
+                let cb = work();
+                let _ = tx.send(cb);
+            });
+    }
+
+    fn drain_bg(&mut self) -> bool {
+        let mut cbs: Vec<MainCallback> = Vec::new();
+        while let Ok(cb) = self.bg_rx.try_recv() {
+            cbs.push(cb);
+        }
+        if cbs.is_empty() {
+            return false;
+        }
+        for cb in cbs {
+            cb(self);
+        }
+        true
+    }
+
+    /// 主线程定时轮询（约 30ms 一次）：取回预览拖动结果、预览渲染结果、后台任务回调与缩略图结果。
+    /// 所有重 CPU 工作都在后台线程，因此 UI 点击始终即时响应。
+    pub fn poll_background(&mut self) -> bool {
+        let mut changed = false;
+
+        // 1) 预览浮窗拖动/缩放产生的坐标与尺寸变更
+        let pending = self
+            .preview
+            .as_ref()
+            .and_then(|p| p.shared.lock().ok().map(|mut m| std::mem::take(&mut m.pending)))
+            .unwrap_or_default();
+        if !pending.is_empty() {
+            self.apply_preview_changes(pending);
+            self.save_dirty = true;
+            // 提交后台重绘任务（位置变化只同步窗口，尺寸变化才会真正重绘）
+            self.refresh_preview();
+            changed = true;
+        }
+        if self.save_dirty && self.last_save.elapsed() >= Duration::from_millis(250) {
+            let _ = self.save();
+            self.save_dirty = false;
+            self.last_save = Instant::now();
+        }
+
+        // 2) 后台预览线程渲染完成的图像/壁纸结果
+        if let Some(mut session) = self.preview.take() {
+            let layout = self.cur_program().map(PreviewLayout::from_program);
+            let did = session.poll(layout.as_ref());
+            self.preview = Some(session);
+            changed |= did;
+        }
+
+        // 3) 其他后台任务（应用壁纸、主题、还原、计划任务、检查更新等）
+        if self.drain_bg() {
+            changed = true;
+        }
+
+        // 4) 缩略图后台生成完成
+        if crate::storage::thumbs::take_updated() {
+            if self.restore_panel.is_some() {
+                self.open_restore_panel();
+            }
+            changed = true;
+        }
+        changed
     }
 
     /// 新建方案：克隆系统模板，设置名称及各显示器壁纸
@@ -345,24 +442,50 @@ impl AppState {
         Ok(())
     }
 
-    /// 应用当前方案并设为正在使用。
-    /// 若正处于桌面位置预览，先结束预览（销毁浮窗、还原临时壁纸），再把调整后的坐标/尺寸固化进最终壁纸。
-    pub fn apply_current(&mut self) -> Result<()> {
+    /// 应用当前方案并设为正在使用（异步：完整合成/写盘/设置壁纸在后台线程完成，UI 不阻塞）。
+    /// 若正处于桌面位置预览，先同步拖动结果并结束预览，再把调整后的坐标/尺寸固化进最终壁纸。
+    pub fn apply_current_async(&mut self) {
+        if self.applying {
+            self.notify_msg("正在应用到桌面，请稍候…");
+            return;
+        }
         // 先同步尚未被轮询取走的拖动/缩放结果，确保「调整好立刻点应用」也使用最新位置
         self.flush_preview_changes();
         let Some(program) = self.cur_program().cloned() else {
-            anyhow::bail!("请先选择一个方案！");
+            self.notify_msg("请先选择一个方案！");
+            return;
         };
         self.stop_preview();
+        if self.save_dirty {
+            let _ = self.save();
+            self.save_dirty = false;
+            self.last_save = Instant::now();
+        }
+        let group = self.group.clone();
+        let user = self.user.clone();
+        let paths = self.paths.clone();
         let today = Local::now().date_naive();
-        apply_program(&program, &self.group, &self.user, &self.paths, today)?;
-        let p = self.group.get_cur_user_programs(&self.user);
-        p.last_program_id = program.id.clone();
-        p.set_last_apply_now();
-        p.is_use_theme = false;
-        self.save()?;
-        self.notify_msg(format!("已应用「{}」到桌面壁纸", program.name));
-        Ok(())
+        let program_id = program.id.clone();
+        let program_name = program.name.clone();
+        self.applying = true;
+        self.notify_msg(format!("正在应用「{program_name}」到桌面壁纸…"));
+        self.spawn_bg(move || {
+            let result = apply_program(&program, &group, &user, &paths, today);
+            Box::new(move |s: &mut AppState| {
+                s.applying = false;
+                match result {
+                    Ok(()) => {
+                        let p = s.group.get_cur_user_programs(&s.user);
+                        p.last_program_id = program_id;
+                        p.set_last_apply_now();
+                        p.is_use_theme = false;
+                        let _ = s.save();
+                        s.notify_msg(format!("已应用「{program_name}」到桌面壁纸"));
+                    }
+                    Err(e) => s.notify_msg(format!("应用壁纸失败：{e:#}")),
+                }
+            })
+        });
     }
 
     pub fn delete_current(&mut self) -> Result<()> {
@@ -396,28 +519,47 @@ impl AppState {
         let _ = self.save();
     }
 
-    /// 切换是否启用 Win7 主题幻灯片
-    pub fn toggle_theme(&mut self) -> Result<()> {
-        let Some(p) = self.programs() else { return Ok(()) };
+    /// 切换是否启用 Win7 主题幻灯片（异步构建主题与壁纸，不阻塞 UI）
+    pub fn toggle_theme_async(&mut self) {
+        if self.theme_busy {
+            self.notify_msg("正在处理主题幻灯片，请稍候…");
+            return;
+        }
+        let Some(p) = self.programs() else { return };
         if !p.programs.iter().any(|x| x.selected) {
-            anyhow::bail!("请先选择要使用的方案！");
+            self.notify_msg("请先选择要使用的方案！");
+            return;
         }
         let next = !p.is_use_theme;
-        if next {
-            let monitors = enumerate_monitors();
-            theme::use_theme(&self.group, &self.user, &self.paths, &monitors, Local::now().date_naive())?;
-        } else {
+        if !next {
             let p = self.group.get_cur_user_programs(&self.user);
             theme::clear_traces(&self.paths, p);
+            self.group.get_cur_user_programs(&self.user).is_use_theme = false;
+            let _ = self.save();
+            self.notify_msg("已关闭主题幻灯片");
+            return;
         }
-        self.group.get_cur_user_programs(&self.user).is_use_theme = next;
-        self.save()?;
-        self.notify_msg(if next {
-            "已启用主题幻灯片（正在通过系统个性化设置应用 .theme）"
-        } else {
-            "已关闭主题幻灯片"
+        self.theme_busy = true;
+        self.notify_msg("正在启用主题幻灯片（后台生成壁纸与 .theme 文件）…");
+        let group = self.group.clone();
+        let user = self.user.clone();
+        let paths = self.paths.clone();
+        let today = Local::now().date_naive();
+        self.spawn_bg(move || {
+            let monitors = enumerate_monitors();
+            let result = theme::use_theme(&group, &user, &paths, &monitors, today);
+            Box::new(move |s: &mut AppState| {
+                s.theme_busy = false;
+                match result {
+                    Ok(_) => {
+                        s.group.get_cur_user_programs(&s.user).is_use_theme = true;
+                        let _ = s.save();
+                        s.notify_msg("已启用主题幻灯片（正在通过系统个性化设置应用 .theme）");
+                    }
+                    Err(e) => s.notify_msg(format!("启用主题幻灯片失败：{e:#}")),
+                }
+            })
         });
-        Ok(())
     }
 
     /// 打开「还原壁纸」确认面板，先展示备份时间与各显示器原始壁纸的缩略图
@@ -431,9 +573,14 @@ impl AppState {
             .iter()
             .map(|entry| {
                 let file = crate::system::backup::resolve_entry_file(&self.paths, entry);
-                let thumb = file
+                let thumb_state = file
                     .as_ref()
-                    .and_then(|f| crate::storage::thumb_for(&self.paths, f));
+                    .map(|f| crate::storage::thumb_state(&self.paths, f));
+                let thumb = match &thumb_state {
+                    Some(crate::storage::ThumbState::Ready(p)) => Some(p.clone()),
+                    _ => None,
+                };
+                let thumb_pending = matches!(thumb_state, Some(crate::storage::ThumbState::Pending));
                 let file_name = file
                     .as_ref()
                     .and_then(|f| f.file_name())
@@ -461,6 +608,7 @@ impl AppState {
                     file_name,
                     source_path: entry.source_path.clone(),
                     thumb,
+                    thumb_pending,
                     available: file.is_some(),
                 }
             })
@@ -476,24 +624,29 @@ impl AppState {
         self.restore_panel = None;
     }
 
-    /// 在确认面板点击「还原此壁纸」：结束预览并还原备份的原始壁纸
-    pub fn confirm_restore_original_wallpaper(&mut self) {
+    /// 在确认面板点击「还原此壁纸」：结束预览并在后台还原备份的原始壁纸
+    pub fn confirm_restore_original_wallpaper_async(&mut self) {
         self.restore_panel = None;
         self.stop_preview();
-        match crate::system::backup::restore_original_wallpaper(&self.paths) {
-            Ok(Some(n)) if n > 0 => {
-                self.notify_msg(format!("已将 {n} 个显示器还原为原始壁纸"));
-            }
-            Ok(Some(_)) => {
-                let _ = crate::system::shell_open("ms-settings:personalization-background");
-                self.notify_msg("备份的原始壁纸文件已丢失，已打开系统「个性化-背景」供手动选择");
-            }
-            Ok(None) => {
-                let _ = crate::system::shell_open("ms-settings:personalization-background");
-                self.notify_msg("未找到原始壁纸备份，已打开系统「个性化-背景」供手动选择");
-            }
-            Err(e) => self.notify_msg(format!("还原壁纸失败：{e:#}")),
-        }
+        let paths = self.paths.clone();
+        self.notify_msg("正在还原原始壁纸…");
+        self.spawn_bg(move || {
+            let result = crate::system::backup::restore_original_wallpaper(&paths);
+            Box::new(move |s: &mut AppState| match result {
+                Ok(Some(n)) if n > 0 => {
+                    s.notify_msg(format!("已将 {n} 个显示器还原为原始壁纸"));
+                }
+                Ok(Some(_)) => {
+                    let _ = crate::system::shell_open("ms-settings:personalization-background");
+                    s.notify_msg("备份的原始壁纸文件已丢失，已打开系统「个性化-背景」供手动选择");
+                }
+                Ok(None) => {
+                    let _ = crate::system::shell_open("ms-settings:personalization-background");
+                    s.notify_msg("未找到原始壁纸备份，已打开系统「个性化-背景」供手动选择");
+                }
+                Err(e) => s.notify_msg(format!("还原壁纸失败：{e:#}")),
+            })
+        });
     }
 
     /// 无备份时从面板打开系统「个性化-背景」设置
@@ -534,16 +687,56 @@ impl AppState {
         let _ = self.save();
     }
 
-    pub fn set_auto_refresh(&mut self, enabled: bool) -> Result<()> {
-        if enabled {
-            create_midnight_task(&self.exe_path())?;
-        } else {
-            delete_task()?;
+    /// 启用/关闭 0 点自动刷新计划任务（schtasks 进程调用放到后台线程）
+    pub fn set_auto_refresh_async(&mut self, enabled: bool) {
+        if self.applying {
+            return;
         }
-        let p = self.group.get_cur_user_programs(&self.user);
-        p.preferences.auto_refresh = enabled;
-        self.save()?;
-        Ok(())
+        let exe = self.exe_path();
+        self.notify_msg(if enabled {
+            "正在创建 0 点自动刷新计划任务…"
+        } else {
+            "正在删除 0 点自动刷新计划任务…"
+        });
+        self.spawn_bg(move || {
+            let result = if enabled {
+                create_midnight_task(&exe)
+            } else {
+                delete_task()
+            };
+            Box::new(move |s: &mut AppState| match result {
+                Ok(()) => {
+                    s.group.get_cur_user_programs(&s.user).preferences.auto_refresh = enabled;
+                    let _ = s.save();
+                    s.notify_msg(if enabled {
+                        "已启用 0 点自动刷新月历（计划任务）"
+                    } else {
+                        "已关闭 0 点自动刷新月历"
+                    });
+                }
+                Err(e) => s.notify_msg(format!("设置计划任务失败：{e:#}")),
+            })
+        });
+    }
+
+    /// 检查更新（网络请求放到后台线程，避免界面卡顿）
+    pub fn check_update_async(&mut self) {
+        if self.checking_update {
+            return;
+        }
+        self.checking_update = true;
+        self.notify_msg("正在检查更新…");
+        self.spawn_bg(move || {
+            let msg = match crate::ui::system_settings::check_update() {
+                Ok(Some(info)) => info,
+                Ok(None) => "当前版本已经是最新！".into(),
+                Err(e) => format!("检查更新失败：{e}（可在项目主页查看发布）"),
+            };
+            Box::new(move |s: &mut AppState| {
+                s.checking_update = false;
+                s.notify_msg(msg);
+            })
+        });
     }
 
     /// 取出预览浮窗的拖动/缩放变更队列并同步到当前方案
@@ -576,6 +769,11 @@ impl AppState {
     /// 结束预览（若正在预览）；退出前先把最后一次拖动结果写回配置
     pub fn stop_preview(&mut self) {
         self.flush_preview_changes();
+        if self.save_dirty {
+            let _ = self.save();
+            self.save_dirty = false;
+            self.last_save = Instant::now();
+        }
         if let Some(mut session) = self.preview.take() {
             session.stop();
         }

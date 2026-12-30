@@ -5,14 +5,28 @@ use crate::ui::widgets::{button, primary_button, state_act};
 use gpui::{ObjectFit, div, img, prelude::*, px, rgb, rgba, white};
 
 fn render_entry(item: &RestorePanelItem) -> impl IntoElement {
-    let thumb_el = match (&item.thumb, item.available) {
-        (Some(t), true) => img(t.clone())
+    let thumb_el = match (&item.thumb, item.available, item.thumb_pending) {
+        (Some(t), true, _) => img(t.clone())
             .w_full()
             .h(px(108.))
             .rounded(px(4.))
             .border(px(1.))
             .border_color(rgb(0x3a3a3a))
             .object_fit(ObjectFit::Cover)
+            .into_any_element(),
+        (_, true, true) => div()
+            .w_full()
+            .h(px(72.))
+            .rounded(px(4.))
+            .border(px(1.))
+            .border_color(rgb(0x3a3a3a))
+            .bg(rgb(0x202020))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(11.))
+            .text_color(rgb(0xa8a8a8))
+            .child("缩略图生成中…")
             .into_any_element(),
         _ => div()
             .w_full()
@@ -164,7 +178,7 @@ fn render_card(panel: &RestorePanelState) -> impl IntoElement {
                     div()
                         .flex()
                         .gap(px(8.))
-                        .child(primary_button("还原此壁纸", state_act(|s, _| s.confirm_restore_original_wallpaper())))
+                        .child(primary_button("还原此壁纸", state_act(|s, _| s.confirm_restore_original_wallpaper_async())))
                         .child(button("取消", state_act(|s, _| s.close_restore_panel()))),
                 )
                 .child(
