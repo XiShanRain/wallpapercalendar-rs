@@ -212,6 +212,34 @@ impl Wallpaper {
         }
     }
 
+    /// 主屏统一用空串设备名保存。若配置里残留了「当前主屏设备名」的独立条目
+    /// （例如该显示器以前是副屏、或显示布局调整后成了主屏），把它合并回基础设置并清理壁纸库归属，
+    /// 避免主屏设置出现“界面上改的是 base、合成时却读到旧条目”的错位。
+    pub fn normalize_primary_device(&mut self, primary_device: &str) {
+        if primary_device.is_empty() {
+            return;
+        }
+        if let Some(set) = self.monitor_settings.remove(primary_device) {
+            self.image_path = set.image_path;
+            self.back_color = set.back_color;
+            self.wallpaper_style = set.wallpaper_style;
+            self.wallpaper_alignment = set.wallpaper_alignment;
+            self.wallpaper_alignment_geometric = set.wallpaper_alignment_geometric;
+        }
+        let mut changed = false;
+        for item in &mut self.library {
+            if item.device == primary_device {
+                item.device.clear();
+                changed = true;
+            }
+        }
+        if changed {
+            let mut seen = std::collections::HashSet::new();
+            self.library
+                .retain(|i| seen.insert((i.device.clone(), i.image_path.clone())));
+        }
+    }
+
     pub fn item(&self, id: &str) -> Option<&WallpaperItem> {
         self.library.iter().find(|i| i.id == id)
     }

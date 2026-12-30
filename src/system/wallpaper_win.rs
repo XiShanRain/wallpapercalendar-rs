@@ -34,6 +34,9 @@ pub fn monitor_rects(dw: &IDesktopWallpaper) -> Vec<(String, RECT)> {
         for i in 0..count {
             let Ok(path) = dw.GetMonitorDevicePathAt(i) else { continue };
             let id = path.to_string().unwrap_or_default();
+            if id.is_empty() {
+                continue;
+            }
             let Ok(rect) = dw.GetMonitorRECT(PCWSTR(path.as_ptr())) else { continue };
             out.push((id, rect));
         }
@@ -41,21 +44,20 @@ pub fn monitor_rects(dw: &IDesktopWallpaper) -> Vec<(String, RECT)> {
     out
 }
 
-/// 设置指定显示器（或主显示器）壁纸
+/// 设置指定显示器（或主显示器）壁纸。
+/// 指定了具体显示器 ID 时只允许走 `IDesktopWallpaper.SetWallpaper`，失败直接报错：
+/// 不能回退到 `SystemParametersInfoW`，否则会把这一台的图铺到所有显示器，破坏分屏设置。
 pub fn set_wallpaper(path: &str, monitor_id: Option<&str>) -> anyhow::Result<()> {
     let wide = HSTRING::from(path);
-    if let (Some(dw), Some(id)) = (com_desktop_wallpaper(), monitor_id) {
-        if !id.is_empty() {
-            let monitor_hstring = HSTRING::from(id);
-            let res = unsafe {
-                dw.SetWallpaper(PCWSTR(monitor_hstring.as_ptr()), PCWSTR(wide.as_ptr()))
-            };
-            if res.is_ok() {
-                return Ok(());
-            }
-        }
+    if let Some(id) = monitor_id.filter(|id| !id.is_empty()) {
+        let dw = com_desktop_wallpaper()
+            .ok_or_else(|| anyhow::anyhow!("无法访问桌面壁纸接口（IDesktopWallpaper）"))?;
+        let monitor_hstring = HSTRING::from(id);
+        unsafe { dw.SetWallpaper(PCWSTR(monitor_hstring.as_ptr()), PCWSTR(wide.as_ptr())) }
+            .map_err(|e| anyhow::anyhow!("设置显示器壁纸失败: {e}"))?;
+        return Ok(());
     }
-    // 回退：SystemParametersInfoW(SPI_SETDESKWALLPAPER, 1, path, SPIF_UPDATEINIFILE|SPIF_SENDCHANGE)
+    // 未指定显示器 / 系统不支持分屏壁纸（Win7）：整张桌面统一设置
     unsafe {
         SystemParametersInfoW(
             SPI_SETDESKWALLPAPER,

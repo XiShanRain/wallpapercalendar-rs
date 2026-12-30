@@ -7,7 +7,7 @@ use crate::model::{
 };
 use crate::storage::{Paths, current_user, load_config, save_config, store_image};
 use crate::system::autostart::apply_program;
-use crate::system::monitors::enumerate_monitors;
+use crate::system::monitors::{device_display_label, enumerate_monitors};
 use crate::system::registry::set_autorun;
 use crate::system::scheduler::{create_midnight_task, delete_task};
 use crate::system::theme;
@@ -243,7 +243,11 @@ impl AppState {
             self.message = None;
             self.save()?;
             self.refresh_preview();
-            self.notify_msg(format!("已添加 {} 张壁纸，并选用「{name}」", items.len()));
+            self.notify_msg(format!(
+                "已为「{}」添加 {} 张壁纸，并选用「{name}」",
+                device_display_label(device),
+                items.len()
+            ));
         }
         Ok(())
     }
@@ -273,7 +277,10 @@ impl AppState {
         self.message = None;
         self.save()?;
         self.refresh_preview();
-        self.notify_msg(format!("已选用壁纸「{name}」"));
+        self.notify_msg(format!(
+            "已将「{name}」设为「{}」的背景",
+            device_display_label(&device)
+        ));
         Ok(())
     }
 
@@ -296,7 +303,11 @@ impl AppState {
     pub fn delete_wallpaper_item(&mut self, id: &str) -> Result<()> {
         let name = {
             let p = self.cur_program().ok_or_else(|| anyhow::anyhow!("请先选择一个方案！"))?;
-            p.wallpaper.item(id).map(|i| i.name.clone()).unwrap_or_else(|| "壁纸".into())
+            let item = p.wallpaper.item(id);
+            (
+                item.map(|i| i.name.clone()).unwrap_or_else(|| "壁纸".into()),
+                item.map(|i| i.device.clone()).unwrap_or_default(),
+            )
         };
         let Some(p) = self.cur_program_mut() else {
             anyhow::bail!("请先选择一个方案！");
@@ -307,7 +318,11 @@ impl AppState {
         self.message = None;
         self.save()?;
         self.refresh_preview();
-        self.notify_msg(format!("已删除壁纸「{name}」"));
+        self.notify_msg(format!(
+            "已从「{}」删除壁纸「{}」",
+            device_display_label(&name.1),
+            name.0
+        ));
         Ok(())
     }
 
@@ -323,7 +338,10 @@ impl AppState {
         self.message = None;
         self.save()?;
         self.refresh_preview();
-        self.notify_msg("已清除当前显示器背景图片（改为纯背景色），壁纸仍保留在列表中");
+        self.notify_msg(format!(
+            "已清除「{}」的背景图片（改为纯背景色），壁纸仍保留在列表中",
+            device_display_label(device)
+        ));
         Ok(())
     }
 

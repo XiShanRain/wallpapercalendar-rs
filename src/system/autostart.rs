@@ -3,7 +3,7 @@
 use crate::model::{EnumSwitchingFrequency, Program, ProgramsGroup};
 use crate::render::compose_for_screen;
 use crate::storage::{Paths, current_user, save_config};
-use crate::system::monitors::{enumerate_monitors, match_desktop_wallpaper_id};
+use crate::system::monitors::{enumerate_monitors, match_desktop_wallpaper_ids};
 use crate::system::wallpaper_win::{com_desktop_wallpaper, monitor_rects, set_wallpaper};
 use anyhow::Result;
 use chrono::{Datelike, Local, NaiveDate};
@@ -42,6 +42,8 @@ pub fn apply_program(
         .collect();
     for p in old { let _ = std::fs::remove_file(p); }
 
+    // 给每台显示器分配唯一 ID：每台屏幕只设为它自己合成的那张图
+    let monitor_ids = match_desktop_wallpaper_ids(&monitors, &rects);
     for (i, monitor) in monitors.iter().enumerate() {
         let img = compose_for_screen(
             program, date, date, &festivals, monitor.size(), &monitor.device_name, monitor.primary,
@@ -49,8 +51,11 @@ pub fn apply_program(
         );
         let path = paths.wallpaper_dir.join(format!("MyWallPaperNew_{i}.bmp"));
         img.save(&path)?;
-        let monitor_id = match_desktop_wallpaper_id(&monitors, &rects, monitor);
-        set_wallpaper(&path.to_string_lossy(), Some(&monitor_id))?;
+        let monitor_id = monitor_ids.get(i).map(|s| s.as_str()).unwrap_or("");
+        set_wallpaper(
+            &path.to_string_lossy(),
+            if monitor_id.is_empty() { None } else { Some(monitor_id) },
+        )?;
     }
     Ok(())
 }

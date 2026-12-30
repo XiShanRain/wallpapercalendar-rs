@@ -471,3 +471,108 @@ fn wallpaper_library_names_migrated_uuid_friendly() {
     assert_eq!(wp.library[0].name, "壁纸 5632");
     assert_eq!(wp.library[1].name, "我的风景.png");
 }
+
+#[test]
+fn desktop_wallpaper_ids_unique_and_tolerant_to_dpi_or_phantom_entries() {
+    use crate::system::monitors::{Monitor, match_desktop_wallpaper_ids};
+    use windows::Win32::Foundation::RECT;
+    let mon = |name: &str, left: i32, top: i32, w: i32, h: i32, primary: bool| Monitor {
+        device_name: name.into(),
+        left,
+        top,
+        width: w,
+        height: h,
+        primary,
+    };
+    let monitors = vec![
+        mon(r"\\.\DISPLAY1", 0, 0, 1920, 1080, true),
+        mon(r"\\.\DISPLAY2", 1920, 0, 1920, 1080, false),
+    ];
+    // 顺序打乱 + 夹带一个空 ID 的伪条目
+    let rects = vec![
+        ("".to_string(), RECT { left: 0, top: 0, right: 3840, bottom: 1080 }),
+        ("ID_B".to_string(), RECT { left: 1920, top: 0, right: 3840, bottom: 1080 }),
+        ("ID_A".to_string(), RECT { left: 0, top: 0, right: 1920, bottom: 1080 }),
+    ];
+    let ids = match_desktop_wallpaper_ids(&monitors, &rects);
+    assert_eq!(ids, vec!["ID_A".to_string(), "ID_B".to_string()]);
+
+    // 模拟 DPI 缩放后坐标变小：按重叠面积仍能配对，且两台不会分到同一个 ID
+    let scaled = vec![
+        ("ID_A".to_string(), RECT { left: 0, top: 0, right: 1280, bottom: 720 }),
+        ("ID_B".to_string(), RECT { left: 1280, top: 0, right: 2560, bottom: 720 }),
+    ];
+    let ids = match_desktop_wallpaper_ids(&monitors, &scaled);
+    assert_eq!(ids, vec!["ID_A".to_string(), "ID_B".to_string()]);
+    assert_ne!(ids[0], ids[1]);
+
+    // 没有可用 ID 时返回空串（Win7 回退全局设置）
+    let ids = match_desktop_wallpaper_ids(&monitors, &[]);
+    assert_eq!(ids, vec![String::new(), String::new()]);
+}
+
+#[test]
+fn primary_device_settings_are_normalized_to_base() {
+    let mut wp = Wallpaper::default();
+    wp.image_path = Some("assets/primary_old.jpg".into());
+    wp.monitor_settings.insert(
+        r"\\.\DISPLAY1".into(),
+        WallpaperSetting {
+            image_path: Some("assets/now_primary.png".into()),
+            back_color: Rgba::WHITE,
+            ..Default::default()
+        },
+    );
+    wp.library.push(WallpaperItem {
+        id: "1".into(),
+        name: "旧主屏".into(),
+        device: String::new(),
+        image_path: "assets/primary_old.jpg".into(),
+    });
+    wp.library.push(WallpaperItem {
+        id: "2".into(),
+        name: "新主屏".into(),
+        device: r"\\.\DISPLAY1".into(),
+        image_path: "assets/now_primary.png".into(),
+    });
+    wp.monitor_settings.insert(
+        r"\\.\DISPLAY2".into(),
+        WallpaperSetting {
+            image_path: Some("assets/second.png".into()),
+            ..Default::default()
+        },
+    );
+    wp.library.push(WallpaperItem {
+        id: "3".into(),
+        name: "副屏".into(),
+        device: r"\\.\DISPLAY2".into(),
+        image_path: "assets/second.png".into(),
+    });
+
+    wp.normalize_primary_device(r"\\.\DISPLAY1");
+    assert_eq!(wp.monitor_settings.len(), 1);
+    assert!(wp.monitor_settings.contains_key(r"\\.\DISPLAY2"));
+    assert!(wp.monitor_settings.get(r"\\.\DISPLAY1").is_none());
+    assert_eq!(wp.image_path.as_deref(), Some("assets/now_primary.png"));
+    assert_eq!(wp.back_color, Rgba::WHITE);
+    // 原主屏与现在的主屏壁纸项都归主屏，副屏项不受影响
+    assert_eq!(wp.library.len(), 3);
+    assert_eq!(wp.library.iter().filter(|i| i.device.is_empty()).count(), 2);
+    assert_eq!(wp.library.iter().filter(|i| i.device == r"\\.\DISPLAY2").count(), 1);
+    assert_eq!(wp.active_image("").as_deref(), Some("assets/now_primary.png"));
+    assert_eq!(wp.active_image(r"\\.\DISPLAY2").as_deref(), Some("assets/second.png"));
+}
+
+#[test]
+fn preview_refresh_does_not_remove_regenerated_tmp_wallpapers() {
+    use crate::ui::preview::stale_tmp_files;
+    let old = vec![
+        PathBuf::from("x/MyWallPaperTmp_0.bmp"),
+        PathBuf::from("x/MyWallPaperTmp_1.bmp"),
+    ];
+    // 原地覆盖写入同一批文件时，一个都不能删
+    assert!(stale_tmp_files(&old, &old).is_empty());
+    // 显示器减少时，只删多出来的旧文件
+    let fewer = vec![PathBuf::from("x/MyWallPaperTmp_0.bmp")];
+    assert_eq!(stale_tmp_files(&old, &fewer), vec![PathBuf::from("x/MyWallPaperTmp_1.bmp")]);
+}

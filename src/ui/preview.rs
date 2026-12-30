@@ -42,6 +42,16 @@ const CLASS_NAME: windows::core::PCWSTR = windows::core::w!("WallpaperCalendarPr
 const EDGE: i32 = 8;
 const MIN_SIZE: i32 = 40;
 
+/// 预览刷新时只应删除“新临时壁纸列表里已经不存在”的旧文件。
+/// 新旧列表通常沿用相同的 `MyWallPaperTmp_<i>.bmp` 路径（原地覆盖写入），
+/// 若把旧列表全部删掉，会把刚写好的预览壁纸一并删除。
+pub(crate) fn stale_tmp_files(
+    old: &[std::path::PathBuf],
+    new: &[std::path::PathBuf],
+) -> Vec<std::path::PathBuf> {
+    old.iter().filter(|f| !new.contains(f)).cloned().collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewElementKind {
     Calendar,
@@ -484,13 +494,14 @@ impl PreviewSession {
             .map(|dw| crate::system::wallpaper_win::monitor_rects(&dw))
             .unwrap_or_default();
         let mut tmp_files = Vec::new();
+        let ids = crate::system::monitors::match_desktop_wallpaper_ids(monitors, &dw_rects);
         for (i, m) in monitors.iter().enumerate() {
             let img = build_wallpaper_image(&program.wallpaper, Local::now().date_naive(), m.size(), &m.device_name, asset_root);
             let path = wallpaper_dir.join(format!("MyWallPaperTmp_{i}.bmp"));
             img.save(&path)?;
             tmp_files.push(path.clone());
-            let id = crate::system::monitors::match_desktop_wallpaper_id(monitors, &dw_rects, m);
-            set_wallpaper(&path.to_string_lossy(), if id.is_empty() { None } else { Some(&id) })?;
+            let id = ids.get(i).map(|s| s.as_str()).unwrap_or("");
+            set_wallpaper(&path.to_string_lossy(), if id.is_empty() { None } else { Some(id) })?;
         }
         Ok(tmp_files)
     }
@@ -543,8 +554,11 @@ impl PreviewSession {
         let date = Local::now().date_naive();
         let asset_root = paths.config_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         if program.wallpaper != self.last_wallpaper {
+            // 注意：新临时壁纸沿用 MyWallPaperTmp_<i>.bmp 文件名并直接覆盖写入，
+            // 因此只能在写入成功后清理“新列表之外”的旧文件，不能先写新文件再把同路径的旧文件删掉，
+            // 否则刚设置好的预览壁纸会被立刻删除，桌面看起来毫无变化（副屏壁纸尤其明显）。
             if let Ok(files) = Self::apply_tmp_wallpapers(program, &self.monitors, &asset_root, paths.wallpaper_dir.clone()) {
-                for f in self.tmp_files.drain(..) {
+                for f in stale_tmp_files(&self.tmp_files, &files) {
                     let _ = std::fs::remove_file(f);
                 }
                 self.tmp_files = files;

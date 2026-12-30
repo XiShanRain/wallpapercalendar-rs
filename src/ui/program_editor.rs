@@ -90,7 +90,7 @@ fn device_label(device: &str, monitors: &[crate::system::monitors::Monitor]) -> 
         return "主屏".into();
     }
     match monitors.iter().position(|m| m.device_name == device) {
-        Some(i) => format!("显示器 {}", i + 1),
+        Some(i) => crate::system::monitors::monitor_label(i, &monitors[i]),
         None => "其它显示器".into(),
     }
 }
@@ -161,12 +161,13 @@ pub fn render_editor(inputs: &EditorInputs, state: &AppState) -> impl IntoElemen
         }
         EditorSection::Wallpaper => {
             let monitors = enumerate_monitors();
-            let idx = state.monitor_index.min(monitors.len().saturating_sub(1));
-            let device = if monitors.get(idx).map(|m| m.primary).unwrap_or(true) {
+            let idx = state.monitor_index.min(monitors.len() - 1);
+            let device = if monitors[idx].primary {
                 String::new()
             } else {
-                monitors.get(idx).map(|m| m.device_name.clone()).unwrap_or_default()
+                monitors[idx].device_name.clone()
             };
+            let selected_label = crate::system::monitors::monitor_label(idx, &monitors[idx]);
             let setting = program.wallpaper.effective_setting(&device);
             let root = state.paths.config_path.parent().unwrap_or_else(|| std::path::Path::new("."));
             let dev_clear = device.clone();
@@ -176,22 +177,55 @@ pub fn render_editor(inputs: &EditorInputs, state: &AppState) -> impl IntoElemen
             let dev_align = device.clone();
 
             col = col.child(section("壁纸设置"));
+            // 主/副屏用并排标签直接切换（主屏固定为第 1 个），当前编辑的显示器高亮
+            let mut monitor_tabs = div().flex().flex_wrap().items_center().gap(px(4.));
+            for (i, m) in monitors.iter().enumerate() {
+                let key = if m.primary { String::new() } else { m.device_name.clone() };
+                let count = program
+                    .wallpaper
+                    .library
+                    .iter()
+                    .filter(|it| it.device == key)
+                    .count();
+                let label = format!("{}（{}）", crate::system::monitors::monitor_label(i, m), count);
+                let active = i == idx;
+                monitor_tabs = monitor_tabs.child(
+                    button(label, state_act(move |s, _| {
+                        s.monitor_index = i;
+                    }))
+                    .bg(if active { rgb(0x2f6fb2) } else { rgb(0x2d2d2d) }),
+                );
+            }
             col = col.child(row(
                 "显示器",
-                div().flex().items_center().gap(px(8.)).flex_1()
-                    .child(button(format!("{} ({})", idx + 1, if device.is_empty() { "主" } else { "副" }),
-                        state_act(|s, _| {
-                            let count = enumerate_monitors().len().max(1);
-                            s.monitor_index = (s.monitor_index + 1) % count;
-                        })))
-                    .child(div().text_size(px(10.)).text_color(gpui::rgb(0xa8a8a8))
-                        .child(monitors.get(idx).map(|m| format!("{}×{}", m.width, m.height)).unwrap_or_default())),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .flex_1()
+                    .child(monitor_tabs)
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(gpui::rgb(0xa8a8a8))
+                            .child(format!(
+                                "正在设置：{selected_label}（{}×{}），点标签切换主/副屏",
+                                monitors[idx].width, monitors[idx].height
+                            )),
+                    ),
             ));
 
-            // 方案壁纸库：查看本方案下所有壁纸，点击选用，支持添加/换图/删除
-            let items = program.wallpaper.library.clone();
-            col = col.child(section(format!("方案壁纸（{} 张）", items.len())));
-            col = col.child(hint("点击壁纸即可设为它所属显示器的当前背景；「换」更换图片，「删」移出列表。"));
+            // 方案壁纸库：按当前显示器筛选展示，点击选用，支持添加/换图/删除
+            let all_items = program.wallpaper.library.clone();
+            let total = all_items.len();
+            let items: Vec<_> = all_items.into_iter().filter(|i| i.device == device).collect();
+            col = col.child(section(format!(
+                "方案壁纸（共 {total} 张，{selected_label} {} 张）",
+                items.len()
+            )));
+            col = col.child(hint(format!(
+                "下面只列出「{selected_label}」的壁纸：点条目即设为该屏当前背景；「＋ 添加壁纸」也会加到该屏；改动会即时更新桌面预览，未开启预览时请点「位置预览」或「应用到桌面」生效。"
+            )));
             if items.is_empty() {
                 col = col.child(
                     div()
@@ -200,7 +234,9 @@ pub fn render_editor(inputs: &EditorInputs, state: &AppState) -> impl IntoElemen
                         .px(px(4.))
                         .text_size(px(11.))
                         .text_color(gpui::rgb(0xa8a8a8))
-                        .child("本方案还没有壁纸，点下方「＋ 添加壁纸」选择图片，或直接使用纯背景色。"),
+                        .child(format!(
+                            "「{selected_label}」还没有壁纸，点下方「＋ 添加壁纸」选择图片，或直接使用纯背景色。"
+                        )),
                 );
             }
             for item in &items {
@@ -379,7 +415,9 @@ pub fn render_editor(inputs: &EditorInputs, state: &AppState) -> impl IntoElemen
                 .find(|i| i.device == device && program.wallpaper.is_item_active(i))
                 .map(|i| i.name.clone())
                 .unwrap_or_else(|| "（纯背景色）".into());
-            col = col.child(hint(format!("当前显示器背景：{current_bg_label}")));
+            col = col.child(hint(format!(
+                "当前显示器背景：{selected_label} → {current_bg_label}"
+            )));
             col = col.child(row(
                 "背景色",
                 button(

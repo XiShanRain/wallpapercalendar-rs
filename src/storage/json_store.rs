@@ -99,8 +99,10 @@ pub fn load_config(paths: &Paths) -> Result<ProgramsGroup> {
     }
     let user = current_user();
     // 旧配置迁移：把各显示器当前使用的图片补进方案壁纸库
+    let primary_device = crate::system::monitors::primary_device_name();
     for programs in group.users.values_mut() {
         for program in &mut programs.programs {
+            program.wallpaper.normalize_primary_device(&primary_device);
             program.wallpaper.ensure_library();
         }
     }
@@ -171,6 +173,9 @@ pub fn export_program(path: &Path, program: &Program) -> Result<()> {
 pub fn import_program(path: &Path) -> Result<Program> {
     let mut program = read_json::<Program>(path)?;
     program.new_id(); // 导入必须重新分配 GUID
+    program
+        .wallpaper
+        .normalize_primary_device(&crate::system::monitors::primary_device_name());
     program.wallpaper.ensure_library();
     Ok(program)
 }
@@ -182,8 +187,10 @@ pub fn export_programs(path: &Path, programs: &Programs) -> Result<()> {
 pub fn import_programs(path: &Path) -> Result<Vec<Program>> {
     let data = read_json::<Programs>(path)?;
     let mut list = data.programs;
+    let primary_device = crate::system::monitors::primary_device_name();
     for p in &mut list {
         p.new_id();
+        p.wallpaper.normalize_primary_device(&primary_device);
         p.wallpaper.ensure_library();
     }
     Ok(list)
