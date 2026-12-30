@@ -345,7 +345,7 @@ fn preview_drag_move_and_resize_geometry() {
 
 #[test]
 fn wallpaper_library_migration_and_operations() {
-    use crate::model::{Point, Size, Wallpaper, WallpaperSetting};
+    use crate::model::{Wallpaper, WallpaperSetting};
 
     // 旧配置：只有 base 与副屏各自的图片，没有 library
     let mut wp = Wallpaper::default();
@@ -387,9 +387,6 @@ fn wallpaper_library_migration_and_operations() {
     wp.set_active_image(r"\\.\DISPLAY2", None);
     assert_eq!(wp.active_image(r"\\.\DISPLAY2"), None);
     assert_eq!(wp.library.len(), before);
-    // 位置/尺寸等字段保持可用
-    let _ = Point { x: 0, y: 0 };
-    let _ = Size { width: 10, height: 10 };
 }
 
 #[test]
@@ -457,4 +454,20 @@ fn wallpaper_backup_legacy_and_snapshot_and_thumb() {
     assert_eq!(resolve_entry_file(&paths, &loaded.entries[0]), Some(src));
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn wallpaper_library_names_migrated_uuid_friendly() {
+    let mut wp = crate::model::Wallpaper::default();
+    wp.image_path = Some("assets/56321e65-7626-410a-b70c-f5a638c10f22.jpg".into());
+    wp.monitor_settings.insert(
+        r"\\.\DISPLAY2".into(),
+        crate::model::WallpaperSetting {
+            image_path: Some("assets/我的风景.png".into()),
+            ..Default::default()
+        },
+    );
+    wp.ensure_library();
+    assert_eq!(wp.library[0].name, "壁纸 5632");
+    assert_eq!(wp.library[1].name, "我的风景.png");
 }

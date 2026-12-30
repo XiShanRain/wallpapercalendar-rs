@@ -278,12 +278,24 @@ impl Wallpaper {
 }
 
 fn item_name_from_path(path: &str) -> String {
-    Path::new(path)
+    let name = Path::new(path)
         .file_name()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or("壁纸")
-        .to_string()
+        .unwrap_or("壁纸");
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    // 旧配置迁移时只保留了随机文件名（UUID），显示为更友好的「壁纸 xxxx」
+    let looks_uuid = stem.len() == 36
+        && stem.chars().filter(|c| *c == '-').count() == 4
+        && stem.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    if looks_uuid {
+        format!("壁纸 {}", stem[..4].to_ascii_uppercase())
+    } else {
+        name.to_string()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

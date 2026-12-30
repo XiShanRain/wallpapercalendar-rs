@@ -372,10 +372,14 @@ pub fn render_editor(inputs: &EditorInputs, state: &AppState) -> impl IntoElemen
                         state_result(move |s| s.clear_active_wallpaper(&dev_clear)),
                     )),
             );
-            col = col.child(hint(format!(
-                "当前显示器背景：{}",
-                setting.image_path.clone().unwrap_or_else(|| "（纯背景色）".into())
-            )));
+            let current_bg_label = program
+                .wallpaper
+                .library
+                .iter()
+                .find(|i| i.device == device && program.wallpaper.is_item_active(i))
+                .map(|i| i.name.clone())
+                .unwrap_or_else(|| "（纯背景色）".into());
+            col = col.child(hint(format!("当前显示器背景：{current_bg_label}")));
             col = col.child(row(
                 "背景色",
                 button(
@@ -432,10 +436,10 @@ pub fn render_editor(inputs: &EditorInputs, state: &AppState) -> impl IntoElemen
                     };
                     match *st {
                         EnumWallpaperStyle::KeepSize => {
-                            *geo = EnumWallpaperAlignmentGeometric::from_i32((*geo as i32 + 1) % 6);
+                            *al = EnumWallpaperAlignment::from_i32((*al as i32 + 1) % 10);
                         }
                         EnumWallpaperStyle::KeepProportion => {
-                            *al = EnumWallpaperAlignment::from_i32((*al as i32 + 1) % 10);
+                            *geo = EnumWallpaperAlignmentGeometric::from_i32((*geo as i32 + 1) % 6);
                         }
                         EnumWallpaperStyle::Tensile => {}
                     }
@@ -659,8 +663,28 @@ fn wallpaper_align_text(
     geo: EnumWallpaperAlignmentGeometric,
 ) -> String {
     match style {
-        EnumWallpaperStyle::Tensile => "无".into(),
-        EnumWallpaperStyle::KeepSize => format!("{geo:?}"),
-        EnumWallpaperStyle::KeepProportion => format!("{al:?}"),
+        EnumWallpaperStyle::Tensile => "无（拉伸铺满）".into(),
+        EnumWallpaperStyle::KeepSize => match al {
+            EnumWallpaperAlignment::LeftTop => "左上",
+            EnumWallpaperAlignment::Top => "上",
+            EnumWallpaperAlignment::RightTop => "右上",
+            EnumWallpaperAlignment::Left => "左",
+            EnumWallpaperAlignment::Center => "居中",
+            EnumWallpaperAlignment::Right => "右",
+            EnumWallpaperAlignment::LeftBottom => "左下",
+            EnumWallpaperAlignment::Bottom => "下",
+            EnumWallpaperAlignment::RightBottom => "右下",
+            EnumWallpaperAlignment::Spelling => "平铺",
+        }
+        .into(),
+        EnumWallpaperStyle::KeepProportion => match geo {
+            EnumWallpaperAlignmentGeometric::WidthEqualAndTop => "宽度相等，上对齐",
+            EnumWallpaperAlignmentGeometric::WidthEqualAndCenter => "宽度相等，居中",
+            EnumWallpaperAlignmentGeometric::WidthEqualAndBottom => "宽度相等，下对齐",
+            EnumWallpaperAlignmentGeometric::HieghtEqualAndLeft => "高度相等，左对齐",
+            EnumWallpaperAlignmentGeometric::HieghtEqualAndCenter => "高度相等，居中",
+            EnumWallpaperAlignmentGeometric::HieghtEqualAndRight => "高度相等，右对齐",
+        }
+        .into(),
     }
 }
