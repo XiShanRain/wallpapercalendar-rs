@@ -1,0 +1,344 @@
+//! 核心模块单元测试：农历/节气、假期、节日倒计时、JSON 持久化、壁纸变换、渲染合成
+
+use crate::model::*;
+use crate::render::lunar::LunarDate;
+use crate::render::wallpaper::trans_and_size;
+use crate::storage::*;
+use chrono::NaiveDate;
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+fn date(y: i32, m: u32, d: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(y, m, d).unwrap()
+}
+
+fn temp_root(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("wpc-test-{}-{}", tag, uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn temp_paths(root: &std::path::Path) -> Paths {
+    Paths {
+        config_path: root.join("wallpapercalendar-rs.cfg"),
+        legacy_config_path: root.join("MonthCander.sdt"),
+        assets_dir: root.join("assets"),
+        wallpaper_dir: root.join("wallpapers"),
+        theme_file: root.join("wallpapers").join("壁纸月历.theme"),
+    }
+}
+
+#[test]
+fn lunar_spring_festival_and_day_names() {
+    let l2024 = LunarDate::from_solar(date(2024, 2, 10));
+    assert_eq!((l2024.year, l2024.month, l2024.day), (2024, 1, 1));
+    assert!(!l2024.is_leap);
+    assert_eq!(l2024.animal(), "龙");
+    assert_eq!(l2024.lunar_month_text(), "正");
+
+    let l2025 = LunarDate::from_solar(date(2025, 1, 29));
+    assert_eq!((l2025.month, l2025.day), (1, 1));
+    assert_eq!(l2025.animal(), "蛇");
+
+    let l2026 = LunarDate::from_solar(date(2026, 2, 17));
+    assert_eq!((l2026.month, l2026.day), (1, 1));
+    assert_eq!(l2026.animal(), "马");
+
+    let ny2024 = LunarDate::from_solar(date(2024, 1, 1));
+    assert_eq!((ny2024.year, ny2024.month, ny2024.day), (2023, 11, 20));
+    assert_eq!(ny2024.lunar_day_text(), "二十");
+}
+
+#[test]
+fn lunar_solar_terms_and_leap_month() {
+    assert_eq!(LunarDate::from_solar(date(2024, 2, 4)).term_name(date(2024, 2, 4)), "立春");
+    assert_eq!(LunarDate::from_solar(date(2024, 6, 21)).term_name(date(2024, 6, 21)), "夏至");
+    assert_eq!(LunarDate::from_solar(date(2024, 12, 21)).term_name(date(2024, 12, 21)), "冬至");
+    // 2023 年农历闰二月
+    let leap = LunarDate::from_solar(date(2023, 3, 22));
+    assert_eq!(leap.month, 2);
+    assert!(leap.is_leap);
+}
+
+#[test]
+fn holiday_and_workday_table() {
+    assert!(is_holiday(date(2024, 5, 1)));
+    assert!(is_holiday(date(2024, 5, 5)));
+    assert!(!is_holiday(date(2024, 5, 6)));
+    assert!(is_workday(date(2024, 5, 11)));
+    assert!(is_workday(date(2024, 2, 18)));
+    assert!(!is_workday(date(2024, 2, 12)));
+}
+
+#[test]
+fn festival_recent_date_and_countdown() {
+    // 每年一次：跨年查找（同时验证修正了 C# y++ 循环 bug 后不死循环且正确递增月份）
+    let f = Festival {
+        name: "测试".into(),
+        year: 0,
+        month: 5,
+        day: 1,
+        auto_delete_when_expired: false,
+        countdown: true,
+        countdown_max_days: 100,
+    };
+    assert_eq!(f.recent_date(date(2025, 3, 1)), Some(date(2025, 5, 1)));
+    assert_eq!(f.countdown_days(date(2025, 3, 1)), 61);
+    assert_eq!(f.countdown_days(date(2025, 1, 1)), -1); // 超过 countdown_max_days
+    assert!(f.on_time(date(2024, 5, 1)));
+    assert!(!f.on_time(date(2024, 5, 2)));
+
+    // 每月一次
+    let m = Festival { month: 0, day: 15, countdown_max_days: 20, ..f.clone() };
+    assert_eq!(m.recent_date(date(2025, 3, 1)), Some(date(2025, 3, 15)));
+    assert_eq!(m.countdown_days(date(2025, 3, 1)), 14);
+    assert_eq!(m.recent_date(date(2025, 3, 15)), Some(date(2025, 4, 15))); // 严格晚于参照日期
+
+    // 指定年一次性且已过期
+    let once = Festival { year: 2020, month: 1, day: 1, countdown: true, ..f };
+    assert!(once.is_expired(date(2025, 3, 1)));
+    assert_eq!(once.countdown_days(date(2025, 3, 1)), -1);
+    assert!(!once.is_expired(date(2019, 12, 31)));
+}
+
+#[test]
+fn json_store_roundtrip_and_exports() {
+    let root = temp_root("json");
+    let paths = temp_paths(&root);
+    let mut group = ProgramsGroup::default();
+    assert_eq!(group.sys_fextivals.len(), 1);
+    assert!(group.sys_fextivals.get("法定假日").map(|g| g.enabled).unwrap_or(false));
+
+    let templates = system_template_programs("tester");
+    {
+        let p = group.get_cur_user_programs("tester");
+        p.programs = templates.clone();
+        p.last_program_id = templates[0].id.clone();
+    }
+
+    save_config(&paths, &group).unwrap();
+    assert!(paths.config_path.is_file());
+    let loaded = load_config(&paths).unwrap();
+    // load_config 会确保当前 OS 用户存在，因此比较目标用户与系统节日组
+    assert_eq!(loaded.cur_user_programs("tester"), group.cur_user_programs("tester"));
+    assert_eq!(loaded.sys_fextivals, group.sys_fextivals);
+    assert!(loaded.sys_fextivals["法定假日"].enabled);
+
+    // 兼容 MonthCander.sdt 存在但内容为旧二进制时从零建立，并在 save_config 时删除
+    std::fs::write(&paths.legacy_config_path, [0u8, 1, 2, 3]).unwrap();
+    let loaded2 = load_config(&paths).unwrap();
+    assert_eq!(loaded2.sys_fextivals.len(), 1); // 主 cfg 仍在优先读取
+    save_config(&paths, &loaded2).unwrap();
+    assert!(!paths.legacy_config_path.exists());
+
+    // 单方案 / 批量方案 / 节日组导入导出
+    let pro_path = root.join("export.Pro");
+    export_program(&pro_path, &templates[1]).unwrap();
+    let imported = import_program(&pro_path).unwrap();
+    assert_eq!(imported.name, templates[1].name);
+    assert_eq!(imported.calendar, templates[1].calendar);
+
+    let prs_path = root.join("export.Prs");
+    export_programs(&prs_path, group.cur_user_programs("tester").unwrap()).unwrap();
+    let batch = import_programs(&prs_path).unwrap();
+    assert_eq!(batch.len(), templates.len());
+
+    let fg_path = root.join("export.fg");
+    export_festivals_group(&fg_path, "法定假日", &group.sys_fextivals["法定假日"]).unwrap();
+    let (fg_name, fg_val) = import_festivals_group(&fg_path).unwrap();
+    assert_eq!(fg_name, "法定假日");
+    assert_eq!(fg_val.items.len(), 3);
+
+    // 图片入库与相对路径解析
+    let src_png = root.join("src.png");
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 20, 30, 255])).save(&src_png).unwrap();
+    let rel = store_image(&paths, &src_png).unwrap();
+    let resolved = crate::storage::json_store::resolve_image(&paths, &rel);
+    assert!(resolved.is_file());
+    assert_eq!(resolve_image_from(root.as_path(), "assets/a.png"), root.join("assets/a.png"));
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn wallpaper_trans_modes() {
+    let mut s = WallpaperSetting::default();
+    s.wallpaper_style = EnumWallpaperStyle::Tensile;
+    let t = trans_and_size(400, 300, 1920, 1080, &s);
+    assert_eq!((t.w, t.h), (1920, 1080));
+
+    s.wallpaper_style = EnumWallpaperStyle::KeepSize;
+    s.wallpaper_alignment = EnumWallpaperAlignment::Center;
+    let t = trans_and_size(400, 300, 1920, 1080, &s);
+    assert_eq!((t.w, t.h), (400, 300));
+    assert_eq!((t.x, t.y), ((1920 - 400) / 2, (1080 - 300) / 2));
+
+    s.wallpaper_style = EnumWallpaperStyle::KeepProportion;
+    s.wallpaper_alignment_geometric = EnumWallpaperAlignmentGeometric::WidthEqualAndCenter;
+    let t = trans_and_size(400, 300, 1000, 1000, &s);
+    assert_eq!(t.w, 1000);
+    assert_eq!(t.h, 750);
+}
+
+#[test]
+fn render_four_calendars_compose_and_shadow() {
+    let root = temp_root("render");
+    let date = date(2024, 2, 10);
+    let templates = system_template_programs("tester");
+    assert_eq!(templates.len(), 4);
+
+    for (idx, mut p) in templates.into_iter().enumerate() {
+        p.shadow.enabled = true;
+        p.shadow.radius = 3;
+        let img = crate::render::compose::compose_for_screen(
+            &p, date, date, &Festivals::default(), (1280, 720), "", true, &root,
+        );
+        assert_eq!((img.width(), img.height()), (1280, 720));
+        let non_black = img.pixels().filter(|px| px[0] as u32 + px[1] as u32 + px[2] as u32 > 40).count();
+        assert!(non_black > 2000, "日历 {} 合成结果应有可见内容，实际非黑像素 {}", idx, non_black);
+
+        // 阴影开启前后应有像素差异（在含文字的中央区域比较）
+        let mut p_no_shadow = p.clone();
+        p_no_shadow.shadow.enabled = false;
+        let img_no = crate::render::compose::compose_for_screen(
+            &p_no_shadow, date, date, &Festivals::default(), (1280, 720), "", true, &root,
+        );
+        assert_ne!(img.as_raw(), img_no.as_raw(), "开启阴影后渲染结果应变化");
+
+        let out_bmp = root.join(format!("wallpaper_{idx}.bmp"));
+        img.save(&out_bmp).unwrap();
+        assert!(out_bmp.is_file());
+    }
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// 手动运行生成 4 张 1920x1080 样张到 `target/sample_renders/` 供目视验收：
+/// `cargo test export_sample_wallpapers -- --ignored`
+#[test]
+#[ignore = "manual visual snapshot export"]
+fn export_sample_wallpapers() {
+    let root = temp_root("samples-src");
+    let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/sample_renders");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    // 生成一张带渐变与装饰矩形的测试背景壁纸
+    let mut bg = image::RgbaImage::new(1920, 1080);
+    for y in 0..1080u32 {
+        for x in 0..1920u32 {
+            let r = (30 + x * 50 / 1920) as u8;
+            let g = (50 + y * 70 / 1080) as u8;
+            let b = (100 + (x + y) * 60 / 3000) as u8;
+            bg.put_pixel(x, y, image::Rgba([r, g, b, 255]));
+        }
+    }
+    let bg_path = root.join("bg.png");
+    bg.save(&bg_path).unwrap();
+
+    let date = date(2026, 12, 30);
+    let mood_text = String::from("山高月小，水落石出。\n纵有疾风起，人生不言弃。");
+    let mut fests = Festivals { enabled: true, items: Vec::new() };
+    fests.items.push(Festival { name: "元旦节".into(), year: 0, month: 1, day: 1, countdown: true, countdown_max_days: 30, ..Default::default() });
+    fests.items.push(Festival { name: "纪念日".into(), year: 0, month: 12, day: 31, countdown: true, countdown_max_days: 30, ..Default::default() });
+
+    for (idx, mut p) in system_template_programs("tester").into_iter().enumerate() {
+        p.wallpaper.image_path = Some(bg_path.to_string_lossy().into_owned());
+        p.mood_phrase.base.visible = true;
+        p.mood_phrase.base.location = crate::model::element::Point { x: 120, y: 120 };
+        p.mood_phrase.text = mood_text.clone();
+        p.festival_phrase.base.visible = true;
+        p.festival_phrase.base.location = crate::model::element::Point { x: 120, y: 820 };
+        // 月历位置放到合适处
+        match &mut p.calendar {
+            CalendarConfig::Classic(_) => { p.calendar.base_mut().location = crate::model::element::Point { x: 1100, y: 220 }; }
+            CalendarConfig::Horizontal(_) => { p.calendar.base_mut().location = crate::model::element::Point { x: 300, y: 500 }; }
+            CalendarConfig::Week(_) => { p.calendar.base_mut().location = crate::model::element::Point { x: 900, y: 520 }; }
+            CalendarConfig::Vertical(_) => { p.calendar.base_mut().location = crate::model::element::Point { x: 1250, y: 120 }; }
+        }
+        let cal_img = crate::render::compose::render_calendar_element(&p.calendar, date, date, &fests, &p.shadow);
+        cal_img.save(out_dir.join(format!("{}_calendar_element.png", idx))).unwrap();
+
+        let img = crate::render::compose::compose_for_screen(&p, date, date, &fests, (1920, 1080), "", true, &root);
+        let short = match p.calendar {
+            CalendarConfig::Classic(_) => "classic",
+            CalendarConfig::Horizontal(_) => "horizontal",
+            CalendarConfig::Week(_) => "week",
+            CalendarConfig::Vertical(_) => "vertical",
+        };
+        let out = out_dir.join(format!("sample_{}_{short}.png", idx));
+        img.save(&out).unwrap();
+        println!("saved {}", out.display());
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn program_switching_order_and_random() {
+    let mut progs = system_template_programs("u");
+    // 第三个方案标记为不参与轮换：next_program 是否过滤 selected？
+    // 按当前模型 selected 表示勾选参与轮换，测试默认全部参与。
+    let mut p = Programs {
+        programs: std::mem::take(&mut progs),
+        last_program_id: String::new(),
+        ..Default::default()
+    };
+    p.last_program_id = p.programs[0].id.clone();
+    let first_id = p.programs[0].id.clone();
+    let second_id = p.programs[1].id.clone();
+    assert_eq!(p.next_program().map(|x| x.id.clone()), Some(second_id.clone()));
+    p.last_program_id = p.programs[p.programs.len() - 1].id.clone();
+    assert_eq!(p.next_program().map(|x| x.id.clone()), Some(first_id));
+
+    let ids: HashSet<String> = p.programs.iter().map(|x| x.id.clone()).collect();
+    for _ in 0..50 {
+        let next = p.next_program().unwrap();
+        assert!(ids.contains(&next.id));
+    }
+}
+
+#[test]
+fn replace_calendar_maps_four_kinds_and_default_sizes() {
+    use crate::ui::state::replace_calendar;
+    let mut cal = CalendarConfig::Classic(Default::default());
+    cal.base_mut().location.x = 123;
+    cal.base_mut().location.y = 456;
+
+    replace_calendar(&mut cal, 1);
+    assert!(matches!(cal, CalendarConfig::Horizontal(_)));
+    assert_eq!(cal.base().size.width, 1000);
+    assert_eq!(cal.base().size.height, 60);
+    assert_eq!(cal.base().location.x, 123);
+    assert_eq!(cal.base().location.y, 456);
+
+    replace_calendar(&mut cal, 2);
+    assert!(matches!(cal, CalendarConfig::Week(_)));
+    assert_eq!(cal.base().size.width, 400);
+    assert_eq!(cal.base().size.height, 120);
+
+    replace_calendar(&mut cal, 3);
+    assert!(matches!(cal, CalendarConfig::Vertical(_)));
+    assert_eq!(cal.base().size.height, 800);
+
+    replace_calendar(&mut cal, 0);
+    assert!(matches!(cal, CalendarConfig::Classic(_)));
+    assert_eq!(cal.base().size.width, 400);
+    assert_eq!(cal.base().size.height, 300);
+}
+
+#[test]
+fn preview_drag_move_and_resize_geometry() {
+    use crate::ui::preview::{compute_move_rect, compute_resize_rect};
+
+    // 整体平移：尺寸不变，位置随鼠标位移
+    assert_eq!(compute_move_rect(100, 200, 400, 300, 25, -10), (125, 190, 400, 300));
+
+    // 拖右下角放大
+    assert_eq!(compute_resize_rect(100, 200, 400, 300, 30, 20, false, true, false, true), (100, 200, 430, 320));
+    // 拖左上角缩小/移动：右下角保持不动
+    assert_eq!(compute_resize_rect(100, 200, 400, 300, 30, 20, true, false, true, false), (130, 220, 370, 280));
+    // 左右两条边同时位移相同距离：宽度不变，整体平移
+    assert_eq!(compute_resize_rect(100, 200, 400, 300, 10, 10, true, true, true, true), (110, 210, 400, 300));
+    // 缩到最小尺寸被钳制为 40×40（左侧/上侧拖动时保持右/下边界不动）
+    assert_eq!(compute_resize_rect(100, 200, 400, 300, 500, 500, true, false, true, false), (460, 460, 40, 40));
+    assert_eq!(compute_resize_rect(100, 200, 400, 300, -500, -500, false, true, false, true), (100, 200, 40, 40));
+}

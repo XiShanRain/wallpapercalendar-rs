@@ -1,0 +1,5 @@
+/target
+*.cfg
+MonthCander.sdt
+/assets/*.png
+!/assets/icons/

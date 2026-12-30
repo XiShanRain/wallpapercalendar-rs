@@ -1,0 +1,41 @@
+[package]
+name = "wallpapercalendar-rs"
+version = "3.7.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "在壁纸上生成月历、心情短语与节日短语的工具（Rust + GPUI 复刻）"
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+anyhow = "1"
+chrono = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+dirs = "6"
+image = "0.25"
+cosmic-text = "0.14"
+tiny-skia = "0.11"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Controls_Dialogs",
+] }
+rfd = "0.15"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+quick-xml = "0.38"
+unicode-segmentation = "1"
+
+# gpui-macros 0.3.0 使用未稳定的 str::trim_prefix（Rust 1.99 仍不稳定）；
+# 本地 vendor 仅将该调用替换为等价的 str::strip_prefix，其余代码完全一致。
+[patch.crates-io]
+gpui-macros = { path = "vendor/gpui-macros" }
+gpui = { path = "vendor/gpui" }
